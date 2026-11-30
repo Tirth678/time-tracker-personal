@@ -1,11 +1,22 @@
 import { z } from "zod";
 
-import type { SessionPage, StudySession, StudyStats } from "../../lib/types";
+import { normalizeBreaks, spanSeconds } from "../../lib/breaks";
+import { encodeActivity } from "../../lib/insights";
+import {
+  MAX_ACTIVITY_ENTRIES,
+  type ActivityLog,
+  type SessionPage,
+  type StudySession,
+  type StudyStats,
+} from "../../lib/types";
 import { HttpError } from "../errors";
 import type { Db, Row } from "./client";
 
 export interface SessionStore {
-  list(options: { limit: number; cursor?: string }): Promise<SessionPage>;
+  /** Sessions newest first; `from` and `to` (ISO instants) limit them to those that started in between. */
+  list(options: { limit: number; cursor?: string; from?: string; to?: string }): Promise<SessionPage>;
+  /** Every session's start, length and name: what the charts are drawn from. */
+  activity(): Promise<ActivityLog>;
   /** Inserts the sessions that are not stored yet and returns how many were new. */
   saveMany(sessions: StudySession[]): Promise<number>;
   /** Returns false when no session with that id exists. */
@@ -32,11 +43,12 @@ const SESSION_COLUMNS = `
   to_char(ended_at   AT TIME ZONE 'UTC', ${ISO_MS}) AS ended_at,
   duration_seconds,
   pomodoros_completed,
+  breaks::text AS breaks,
   to_char(started_at AT TIME ZONE 'UTC', ${ISO_US}) AS cursor_at
 `;
 
 function toSession(row: Row): StudySession {
-  return {
+  const session: StudySession = {
     id: String(row.id),
     name: String(row.name),
     mode: row.mode === "pomodoro" ? "pomodoro" : "stopwatch",
@@ -45,6 +57,16 @@ function toSession(row: Row): StudySession {
     durationSeconds: Number(row.duration_seconds),
     pomodorosCompleted: Number(row.pomodoros_completed),
   };
+  const breaks = typeof row.breaks === "string" ? normalizeBreaks(parseJson(row.breaks), spanSeconds(session)) : undefined;
+  return breaks ? { ...session, breaks } : session;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }
 
 // Keyset pagination: the cursor is the (started_at, id) of the last row served.
@@ -64,30 +86,54 @@ function decodeCursor(cursor: string): [startedAt: string, id: string] {
 
 export function createSessionStore(db: Db): SessionStore {
   return {
-    async list({ limit, cursor }) {
+    async list({ limit, cursor, from, to }) {
+      const conditions: string[] = [];
+      const values: unknown[] = [];
+      const value = (given: unknown) => `$${values.push(given)}`;
+
+      if (cursor) {
+        const [startedAt, id] = decodeCursor(cursor);
+        conditions.push(`(started_at, id) < (${value(startedAt)}::text::timestamptz, ${value(id)}::text::uuid)`);
+      }
+      if (from) conditions.push(`started_at >= ${value(from)}::text::timestamptz`);
+      if (to) conditions.push(`started_at < ${value(to)}::text::timestamptz`);
+
       // One extra row tells us whether another page exists.
-      const rows = cursor
-        ? await db.query(
-            `SELECT ${SESSION_COLUMNS}
-               FROM study_sessions
-              WHERE (started_at, id) < ($1::text::timestamptz, $2::text::uuid)
-              ORDER BY started_at DESC, id DESC
-              LIMIT $3::int`,
-            [...decodeCursor(cursor), limit + 1],
-          )
-        : await db.query(
-            `SELECT ${SESSION_COLUMNS}
-               FROM study_sessions
-              ORDER BY started_at DESC, id DESC
-              LIMIT $1::int`,
-            [limit + 1],
-          );
+      const rows = await db.query(
+        `SELECT ${SESSION_COLUMNS}
+           FROM study_sessions
+          ${conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : ""}
+          ORDER BY started_at DESC, id DESC
+          LIMIT ${value(limit + 1)}::int`,
+        values,
+      );
 
       const page = rows.slice(0, limit);
       return {
         sessions: page.map(toSession),
         nextCursor: rows.length > limit ? encodeCursor(page[page.length - 1]) : null,
       };
+    },
+
+    async activity() {
+      // One extra row tells us whether sessions had to be left out.
+      const rows = await db.query(
+        `SELECT round(extract(epoch FROM started_at) * 1000)::float8 AS started_ms,
+                duration_seconds,
+                name
+           FROM study_sessions
+          ORDER BY started_at DESC, id DESC
+          LIMIT $1::int`,
+        [MAX_ACTIVITY_ENTRIES + 1],
+      );
+      return encodeActivity(
+        rows.slice(0, MAX_ACTIVITY_ENTRIES).map((row) => ({
+          startedAt: Math.round(Number(row.started_ms)),
+          seconds: Number(row.duration_seconds),
+          name: String(row.name),
+        })),
+        rows.length > MAX_ACTIVITY_ENTRIES,
+      );
     },
 
     async saveMany(sessions) {
@@ -101,14 +147,15 @@ export function createSessionStore(db: Db): SessionStore {
         ended_at: s.endedAt,
         duration_seconds: s.durationSeconds,
         pomodoros_completed: s.pomodorosCompleted,
+        breaks: s.breaks ?? null,
       }));
 
       // ON CONFLICT DO NOTHING is what makes saving idempotent: a browser that
       // retries after a dropped response can never create a duplicate row.
       const inserted = await db.query(
         `INSERT INTO study_sessions
-                (id, name, mode, started_at, ended_at, duration_seconds, pomodoros_completed)
-         SELECT id, name, mode, started_at, ended_at, duration_seconds, pomodoros_completed
+                (id, name, mode, started_at, ended_at, duration_seconds, pomodoros_completed, breaks)
+         SELECT id, name, mode, started_at, ended_at, duration_seconds, pomodoros_completed, breaks
            FROM jsonb_to_recordset($1::text::jsonb) AS incoming (
                   id uuid,
                   name text,
@@ -116,7 +163,8 @@ export function createSessionStore(db: Db): SessionStore {
                   started_at timestamptz,
                   ended_at timestamptz,
                   duration_seconds integer,
-                  pomodoros_completed integer
+                  pomodoros_completed integer,
+                  breaks jsonb
                 )
          ON CONFLICT (id) DO NOTHING
          RETURNING id`,

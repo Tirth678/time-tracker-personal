@@ -1,4 +1,5 @@
 import type {
+  ActivityLog,
   ApiErrorBody,
   HealthStatus,
   SaveSessionsResult,
@@ -27,7 +28,9 @@ export class ApiError extends Error {
 export interface TrackerApi {
   health(): Promise<HealthStatus>;
   stats(todayStart: string): Promise<StudyStats>;
-  sessions(options: { limit: number; cursor?: string }): Promise<SessionPage>;
+  /** `from` and `to` (ISO instants) limit the sessions to those that started in between. */
+  sessions(options: { limit: number; cursor?: string; from?: string; to?: string }): Promise<SessionPage>;
+  activity(): Promise<ActivityLog>;
   saveSessions(sessions: StudySession[]): Promise<SaveSessionsResult>;
   deleteSession(id: string): Promise<void>;
 }
@@ -84,8 +87,13 @@ export function createApi(baseUrl = ""): TrackerApi {
 
     stats: (todayStart) => request(`/api/stats?todayStart=${encodeURIComponent(todayStart)}`),
 
-    sessions: ({ limit, cursor }) =>
-      request(`/api/sessions?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`),
+    sessions: ({ limit, ...filters }) => {
+      const query = new URLSearchParams({ limit: String(limit) });
+      for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
+      return request(`/api/sessions?${query}`);
+    },
+
+    activity: () => request("/api/activity"),
 
     saveSessions: (sessions) => request("/api/sessions", { method: "POST", body: JSON.stringify({ sessions }) }),
 

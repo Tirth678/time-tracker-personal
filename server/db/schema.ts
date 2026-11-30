@@ -31,6 +31,10 @@ export const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS study_sessions_started_at_idx
     ON study_sessions (started_at DESC, id DESC);
+
+  -- The pauses and breaks inside a session: [[from, to], …] in seconds after
+  -- started_at. NULL for sessions stored before they were recorded.
+  ALTER TABLE study_sessions ADD COLUMN IF NOT EXISTS breaks jsonb;
 `;
 
 /**

@@ -18,6 +18,19 @@
 }
 @custom-variant short (@media (max-height: 779px) and (min-aspect-ratio: 5/4));
 
+/*
+ * roomy: wide and high enough for a card in the bottom corner that covers
+ *        nothing of the timer: the YouTube player at its full size. Everywhere
+ *        else it is a low strip, with a small player and the title beside it.
+ */
+@custom-variant roomy (@media (min-width: 68.75rem) and (min-height: 780px));
+/* tight: hardly any height to spare: a small phone, or any phone on its side. */
+@custom-variant tight {
+  @media (max-height: 500px), (max-height: 639px) and (max-width: 639px) {
+    @slot;
+  }
+}
+
 @theme {
   --font-sans: var(--font-geist), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-serif: var(--font-instrument), "Iowan Old Style", "Palatino Linotype", Georgia, serif;

@@ -22,7 +22,8 @@ export interface AppDependencies {
  *
  *   GET    /api/health         is the API up, and is a database connected?
  *   GET    /api/stats          total time studied (+ today, with ?todayStart=)
- *   GET    /api/sessions       finished sessions, newest first (?limit=&cursor=)
+ *   GET    /api/sessions       finished sessions, newest first (?limit=&cursor=&from=&to=)
+ *   GET    /api/activity       every session's start, length and name, for the charts
  *   POST   /api/sessions       save finished sessions (idempotent, per-session result)
  *   DELETE /api/sessions/:id   delete a session
  */
@@ -55,7 +56,9 @@ export function createApp({ getStore }: AppDependencies): Express {
     res.setHeader("Cache-Control", "no-store");
     next();
   });
-  api.use(express.json({ limit: "256kb" }));
+  // Room for the largest request that passes validation: 200 sessions with 500
+  // breaks each come to about 1.7 MB. (Vercel accepts bodies up to 4.5 MB.)
+  api.use(express.json({ limit: "2mb" }));
 
   api.get("/health", async (_req, res) => {
     let status: HealthStatus;
@@ -78,6 +81,10 @@ export function createApp({ getStore }: AppDependencies): Express {
   api.get("/sessions", async (req, res) => {
     const options = parseOrThrow(listSessionsQuerySchema, req.query);
     res.json(await withStore((store) => store.list(options)));
+  });
+
+  api.get("/activity", async (_req, res) => {
+    res.json(await withStore((store) => store.activity()));
   });
 
   api.post("/sessions", async (req, res) => {

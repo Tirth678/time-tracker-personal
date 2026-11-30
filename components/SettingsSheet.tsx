@@ -129,7 +129,7 @@ function BackgroundSettings({ failed, onRetry }: { failed: boolean; onRetry: () 
       const media = await probeMedia(url, guessMediaKind(url));
       if (!media) {
         setError(
-          "That link doesn’t lead straight to a picture or video this browser can show. Pages such as YouTube won’t work — use a direct file link, or upload the file instead.",
+          "That link doesn’t lead straight to a picture or video this browser can show. Use a direct file link, or upload the file instead. (A YouTube link goes into the YouTube player, at the top of the page.)",
         );
         return;
       }

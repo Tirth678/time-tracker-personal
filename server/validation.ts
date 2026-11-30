@@ -1,8 +1,10 @@
 import { z } from "zod";
 
+import { normalizeBreaks, spanSeconds } from "../lib/breaks";
 import {
   EARLIEST_SESSION_START_MS,
   MAX_POMODOROS_COMPLETED,
+  MAX_SESSION_BREAKS,
   SESSION_NAME_MAX_LENGTH,
   TIMER_MODES,
   type StudySession,
@@ -49,6 +51,8 @@ export const sessionSchema = z
     endedAt: instant,
     durationSeconds: z.number().int().min(0).max(MAX_INT32),
     pomodorosCompleted: z.number().int().min(0).max(MAX_POMODOROS_COMPLETED).default(0),
+    // Optional: sessions from before breaks were recorded do not have them.
+    breaks: z.array(z.tuple([z.number(), z.number()])).max(MAX_SESSION_BREAKS).optional(),
   })
   .superRefine((session, ctx) => {
     const startedMs = Date.parse(session.startedAt);
@@ -69,6 +73,12 @@ export const sessionSchema = z
         message: "durationSeconds cannot be longer than the time between startedAt and endedAt",
       });
     }
+  })
+  // The breaks only describe the session, so they are tidied up rather than
+  // refused: put in order, merged where they overlap and kept inside the session.
+  .transform(({ breaks, ...session }): StudySession => {
+    const tidy = normalizeBreaks(breaks, spanSeconds(session));
+    return tidy ? { ...session, breaks: tidy } : session;
   });
 
 /** The request body of POST /api/sessions. Each session is validated on its own. */
@@ -79,6 +89,10 @@ export const saveSessionsSchema = z.object({
 export const listSessionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(30),
   cursor: z.string().min(1).max(200).optional(),
+  /** Only sessions that started at or after this instant… */
+  from: instant.optional(),
+  /** …and before this one. */
+  to: instant.optional(),
 });
 
 export const statsQuerySchema = z.object({

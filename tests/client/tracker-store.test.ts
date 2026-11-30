@@ -1,12 +1,16 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { TrackerApi } from "../../lib/client/api";
 import { DEFAULT_SETTINGS } from "../../lib/client/settings";
 import { memoryStorage, type KeyValueStorage } from "../../lib/client/storage";
 import {
   createTrackerStore,
   PAGE_SIZE,
+  selectEntries,
   selectHasOlder,
   selectHistory,
+  selectLiveSession,
+  selectRange,
   selectRecentNames,
   selectTotals,
   selectUnsyncedCount,
@@ -14,6 +18,7 @@ import {
   type TrackerEvent,
   type TrackerStore,
 } from "../../lib/client/tracker-store";
+import { encodeActivity, toEntry } from "../../lib/insights";
 import type { StudySession } from "../../lib/types";
 import { startLiveApi, type LiveApi } from "../helpers/live-api";
 import { makeSession } from "../helpers/sessions";
@@ -51,14 +56,21 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function open(storage: KeyValueStorage = memoryStorage()): TrackerStore {
-  const store = createTrackerStore({ storage, api: live.api, retryDelaysMs: [20, 40] });
+function open(storage: KeyValueStorage = memoryStorage(), api: TrackerApi = live.api): TrackerStore {
+  const store = createTrackerStore({ storage, api, retryDelaysMs: [20, 40] });
   stores.push(store);
   return store;
 }
 
 const advance = (ms: number) => vi.setSystemTime(Date.now() + ms);
 const totals = (store: TrackerStore) => selectTotals(store.getState(), Date.now());
+/** What the charts are drawn from: `[name, seconds]` of every session, newest first. */
+const charted = (store: TrackerStore) =>
+  selectEntries(store.getState())
+    .sort((a, b) => b.startedAt - a.startedAt)
+    .map((entry) => [entry.name, entry.seconds]);
+const chartedSeconds = (store: TrackerStore) =>
+  selectEntries(store.getState()).reduce((sum, entry) => sum + entry.seconds, 0);
 
 /** Runs a complete session of the given length and returns what was stored. */
 function study(store: TrackerStore, name: string, minutes: number): StudySession {
@@ -104,6 +116,7 @@ describe("the timer", () => {
       endedAt: new Date(T0 + 45 * MIN).toISOString(),
       durationSeconds: 15 * 60,
       pomodorosCompleted: 0,
+      breaks: [[10 * 60, 40 * 60]],
     });
     expect(store.getState().timer).toBeNull();
     expect(totals(store)).toEqual({ totalSeconds: 900, todaySeconds: 900, sessionCount: 1 });
@@ -200,6 +213,57 @@ describe("the timer", () => {
     });
   });
 
+  it("records the breaks of a Pomodoro session: the rest after each round, and pauses", () => {
+    const store = open();
+    store.updateSettings({ mode: "pomodoro" });
+    store.start();
+
+    advance(10 * MIN);
+    store.pause();
+    advance(4 * MIN);
+    store.resume(); // 14 minutes in, 15 minutes of the round left
+    advance(15 * MIN);
+    store.tick(); // the round is over: a break begins
+    advance(5 * MIN);
+    store.tick(); // the break is over: waiting for Start
+    advance(2 * MIN);
+    store.resume();
+    advance(25 * MIN);
+    store.tick(); // second round done, second break begins
+    advance(3 * MIN);
+
+    const session = store.end()!;
+    expect(session).toMatchObject({ durationSeconds: 50 * 60, pomodorosCompleted: 2 });
+    expect(session.breaks).toEqual([
+      [10 * 60, 14 * 60],
+      [29 * 60, 36 * 60],
+    ]);
+    // The break the session was ended in is not part of it.
+    expect(session.endedAt).toBe(new Date(T0 + 61 * MIN).toISOString());
+  });
+
+  it("keeps the record of breaks across a reload", () => {
+    const storage = memoryStorage();
+    const before = open(storage);
+    before.start();
+    advance(10 * MIN);
+    before.pause();
+    advance(5 * MIN);
+    before.resume();
+    advance(10 * MIN);
+    before.pause();
+    before.dispose();
+
+    advance(20 * MIN);
+    const after = open(storage);
+    after.resume();
+    advance(5 * MIN);
+    expect(after.end()?.breaks).toEqual([
+      [10 * 60, 15 * 60],
+      [25 * 60, 45 * 60],
+    ]);
+  });
+
   it("catches up when a phase ended while the page was closed", () => {
     const storage = memoryStorage();
     const before = open(storage);
@@ -252,6 +316,23 @@ describe("a stopwatch nobody is watching", () => {
       name: "Late revision",
       durationSeconds: 40 * 60,
       endedAt: new Date(leftAt).toISOString(),
+    });
+  });
+
+  it("records the time that does not count as a break when the session goes on", () => {
+    const store = open();
+    store.start();
+    watch(store, 40);
+    advance(9 * HOUR);
+    store.tick();
+    store.discardAwayTime();
+    advance(MIN);
+    store.resume();
+    watch(store, 20);
+
+    expect(store.end()).toMatchObject({
+      durationSeconds: 60 * 60,
+      breaks: [[40 * 60, 40 * 60 + 9 * 3600 + 60]],
     });
   });
 
@@ -375,6 +456,43 @@ describe("settings", () => {
       pomodoro: { focusMinutes: 180, roundsBeforeLongBreak: 1, shortBreakMinutes: 5 },
     });
   });
+
+  it("remember the playlist and whether the player is open", () => {
+    const storage = memoryStorage();
+    const store = open(storage);
+    expect(store.getState().settings.player).toEqual({ source: null, open: false });
+
+    const source = { kind: "playlist", list: "PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf", video: "jfKfPfyJRdk" } as const;
+    store.updateSettings({ player: { source, open: true } });
+    expect(open(storage).getState().settings.player).toEqual({ source, open: true });
+
+    // Settings written before the player existed simply have none.
+    storage.setItem(STORAGE_KEYS.settings, JSON.stringify({ mode: "pomodoro" }));
+    expect(open(storage).getState().settings).toMatchObject({ mode: "pomodoro", player: { source: null, open: false } });
+  });
+
+  it("only ever put a real playlist or video id into the player", () => {
+    const load = (player: unknown) => {
+      const storage = memoryStorage();
+      storage.setItem(STORAGE_KEYS.settings, JSON.stringify({ player }));
+      return open(storage).getState().settings.player;
+    };
+
+    expect(load({ source: { kind: "video", video: "jfKfPfyJRdk" }, open: "yes" })).toEqual({
+      source: { kind: "video", video: "jfKfPfyJRdk" },
+      open: false,
+    });
+    for (const source of [
+      { kind: "video", video: "jfKfPfyJRdk?autoplay=1" },
+      { kind: "playlist", list: "PL123/../../watch?v=x" },
+      { kind: "playlist", list: "WL" },
+      "https://evil.example/embed",
+      { kind: "url", url: "https://evil.example/embed" },
+    ]) {
+      expect(load({ source, open: true })).toEqual({ source: null, open: true });
+    }
+    expect(load("player")).toEqual({ source: null, open: false });
+  });
 });
 
 describe("data found in storage", () => {
@@ -442,6 +560,117 @@ describe("data found in storage", () => {
     expect(load({ mode: "pomodoro", phaseDurationMs: 25 * MIN })).toMatchObject({ mode: "pomodoro" });
   });
 
+  it("tidies up the breaks of a stored session, and forgets a record that is not one", () => {
+    const storage = memoryStorage();
+    const ids = ["22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"];
+    storage.setItem(
+      STORAGE_KEYS.sessions,
+      JSON.stringify({
+        local: [
+          // It lasted half an hour: nothing can have happened after 1800 seconds.
+          stored({ durationSeconds: 600, breaks: [[1200, 1500], [300, 600.2], [500, 700], [1700, 9999], [-5, 0]] }),
+          stored({ id: ids[0], breaks: "none" }),
+          stored({ id: ids[1], breaks: [[10, 20], ["30", 40]] }),
+        ],
+        remote: null,
+      }),
+    );
+
+    const [tidy, ...unknown] = open(storage).getState().local;
+    expect(tidy.breaks).toEqual([
+      [300, 700],
+      [1200, 1500],
+      [1700, 1800],
+    ]);
+    expect(unknown.map((session) => session.id)).toEqual(ids);
+    for (const session of unknown) expect(session).not.toHaveProperty("breaks");
+  });
+
+  it("keeps a running timer whose record of breaks is damaged, without the record", () => {
+    const paused = {
+      id: "55555555-5555-4555-8555-555555555555",
+      name: "Stored",
+      mode: "stopwatch",
+      startedAt: T0 - HOUR,
+      phase: "focus",
+      phaseDurationMs: null,
+      phaseElapsedMs: 20 * MIN,
+      runningSince: null,
+      lastActiveAt: T0 - 30 * MIN,
+      focusMs: 0,
+      pomodorosCompleted: 0,
+      breaks: [[T0 - 50 * MIN, T0 - 40 * MIN]],
+      restingSince: T0 - 30 * MIN,
+    };
+    const finish = (overrides: Record<string, unknown>) => {
+      const storage = memoryStorage();
+      storage.setItem(STORAGE_KEYS.timer, JSON.stringify({ ...paused, ...overrides }));
+      const store = open(storage);
+      store.resume();
+      advance(10 * MIN);
+      const session = store.end();
+      vi.setSystemTime(T0);
+      return session;
+    };
+
+    // Intact: the stored pause, and the one that ends with the resume.
+    expect(finish({})).toMatchObject({
+      durationSeconds: 30 * 60,
+      breaks: [
+        [10 * 60, 20 * 60],
+        [30 * 60, 60 * 60],
+      ],
+    });
+
+    for (const damaged of [
+      { breaks: "none" },
+      { breaks: [[T0 - 40 * MIN, T0 - 50 * MIN]] }, // ends before it starts
+      { breaks: [[1, 2]] }, // not moments in time
+      { breaks: [[T0 - 50 * MIN]] },
+      { restingSince: null }, // paused, but since when?
+      { restingSince: "earlier" },
+      { breaks: Array.from({ length: 501 }, () => [T0 - 50 * MIN, T0 - 40 * MIN]) },
+    ]) {
+      const session = finish(damaged);
+      expect(session).toMatchObject({ name: "Stored", durationSeconds: 30 * 60 });
+      expect(session).not.toHaveProperty("breaks");
+    }
+  });
+
+  it("reads the cached activity, skipping what makes no sense", () => {
+    const load = (value: unknown) => {
+      const storage = memoryStorage();
+      storage.setItem(STORAGE_KEYS.activity, typeof value === "string" ? value : JSON.stringify(value));
+      return open(storage).getState().activity;
+    };
+    const entries = [
+      { startedAt: T0 - HOUR, seconds: 1800, name: "LOCK IN" },
+      { startedAt: T0 - 5 * HOUR, seconds: 600, name: "Maths" },
+    ];
+
+    expect(load({ requestedAt: T0 - MIN, ...encodeActivity(entries) })).toEqual({
+      requestedAt: T0 - MIN,
+      entries,
+      truncated: false,
+    });
+    expect(load({ ...encodeActivity(entries, true), requestedAt: "long ago" })).toEqual({
+      requestedAt: 0,
+      entries,
+      truncated: true,
+    });
+    expect(
+      load({
+        requestedAt: T0,
+        names: ["LOCK IN"],
+        entries: [[T0 - HOUR, 1800, 0], [T0, 60, 5], [-1, 60, 0], "junk", [T0, 1e300, 0]],
+      }),
+    ).toEqual({ requestedAt: T0, entries: [entries[0]], truncated: false });
+
+    for (const unreadable of ["{not json", "null", "[]", { names: "x", entries: [] }, { entries: [] }]) {
+      expect(load(unreadable)).toBeNull();
+    }
+  });
+
   it("only accepts a web link as the background", () => {
     const load = (background: unknown) => {
       const storage = memoryStorage();
@@ -495,7 +724,72 @@ describe("without a database", () => {
 
     await store.deleteSession(session.id);
     expect(totals(store).totalSeconds).toBe(0);
+    expect(charted(store)).toEqual([]);
     expect(live.calls).toEqual([]);
+  });
+
+  it("draws the charts from the sessions on the device", async () => {
+    const store = open();
+    const maths = study(store, "Maths", 30);
+    advance(5 * MIN);
+    const physics = study(store, "Physics", 45);
+    await store.sync();
+
+    expect(store.getState().activity).toBeNull();
+    expect(selectEntries(store.getState())).toEqual([toEntry(maths), toEntry(physics)]);
+    expect(live.calls).not.toContain("activity");
+
+    // Everything is on the device, so a day is always known completely.
+    const morning = selectRange(store.getState(), T0, T0 + 31 * MIN);
+    expect(morning.complete).toBe(true);
+    expect(morning.sessions.map((session) => session.name)).toEqual(["Maths"]);
+    expect(selectRange(store.getState(), T0 - HOUR, T0 + 2 * HOUR).sessions.map((session) => session.name)).toEqual([
+      "Physics",
+      "Maths",
+    ]);
+    expect(selectRange(store.getState(), T0 + 3 * HOUR, T0 + 4 * HOUR)).toEqual({ sessions: [], complete: true });
+  });
+
+  it("shows the session in progress as it would be stored right now", () => {
+    const store = open();
+    expect(selectLiveSession(store.getState(), Date.now())).toBeNull();
+
+    store.setDraftName("LOCK IN");
+    store.start();
+    expect(selectLiveSession(store.getState(), Date.now())).toBeNull(); // not a second yet
+
+    advance(20 * MIN);
+    store.pause();
+    advance(10 * MIN);
+    // Paused: it ends where the studying stopped, so far.
+    expect(selectLiveSession(store.getState(), Date.now())).toMatchObject({
+      name: "LOCK IN",
+      durationSeconds: 20 * 60,
+      endedAt: new Date(T0 + 20 * MIN).toISOString(),
+      breaks: [],
+    });
+
+    store.resume();
+    advance(5 * MIN);
+    const live = selectLiveSession(store.getState(), Date.now());
+    expect(live).toMatchObject({ durationSeconds: 25 * 60, breaks: [[20 * 60, 30 * 60]] });
+    // Looking does not change anything: ending stores exactly that session.
+    expect(store.end()).toEqual(live);
+    expect(selectLiveSession(store.getState(), Date.now())).toBeNull();
+  });
+
+  it("follows a Pomodoro round that ran out while showing the session in progress", () => {
+    const store = open();
+    store.updateSettings({ mode: "pomodoro" });
+    store.start();
+    advance(40 * MIN); // nothing has ticked: the timer in the store still says "focus"
+
+    expect(store.getState().timer?.phase).toBe("focus");
+    expect(selectLiveSession(store.getState(), Date.now())).toMatchObject({
+      durationSeconds: 25 * 60,
+      pomodorosCompleted: 1,
+      endedAt: new Date(T0 + 25 * MIN).toISOString(),
+    });
   });
 
   it("uploads everything once a database is connected", async () => {
@@ -780,6 +1074,208 @@ describe("with a database", () => {
     await vi.waitFor(() => expect(live.calls).toContain("stats"));
   });
 
+  describe("the charts", () => {
+    it("are drawn from the whole history, not only from the sessions that are loaded", async () => {
+      const all = Array.from({ length: 70 }, (_, i) =>
+        makeSession({ name: i % 2 ? "LOCK IN" : "Maths", minutesAgo: 100 + i * 10, minutes: 5 }),
+      );
+      await live.store.saveMany(all);
+      const store = open();
+      expect(store.getState().activity).toBeNull();
+      await store.sync();
+
+      expect(selectHistory(store.getState())).toHaveLength(PAGE_SIZE);
+      expect(store.getState().activity).toEqual({ requestedAt: T0, entries: all.map(toEntry), truncated: false });
+      expect(selectEntries(store.getState())).toEqual(all.map(toEntry));
+      expect(chartedSeconds(store)).toBe(totals(store).totalSeconds);
+    });
+
+    it("include a session the server does not know yet, exactly once", async () => {
+      await live.store.saveMany([makeSession({ name: "Last week", minutesAgo: 7 * 24 * 60, minutes: 120 })]);
+      const store = open();
+      await store.sync();
+
+      live.setOnline(false);
+      study(store, "On the train", 30);
+      await store.sync();
+      expect(store.getState().sync.status).toBe("error");
+      expect(charted(store)).toEqual([
+        ["On the train", 1800],
+        ["Last week", 7200],
+      ]);
+
+      // While it is uploaded and the answer comes in, the charts never dip or double.
+      const seen = new Set<number>();
+      const unsubscribe = store.subscribe(() => seen.add(chartedSeconds(store)));
+      live.setOnline(true);
+      await store.sync();
+      unsubscribe();
+
+      expect([...seen]).toEqual([9000]);
+      expect(store.getState().local).toEqual([]);
+      expect(charted(store)).toEqual([
+        ["On the train", 1800],
+        ["Last week", 7200],
+      ]);
+    });
+
+    it("never count a session twice, even if the device and the server both list it", async () => {
+      const store = open();
+      const session = study(store, "Twice?", 25);
+      await store.sync();
+      const { activity } = store.getState();
+      expect(activity?.entries).toEqual([toEntry(session)]);
+
+      // An upload whose answer was lost: the session is still "local", and the server has it too.
+      const both = { ...store.getState(), local: [session] };
+      expect(selectEntries(both)).toEqual([toEntry(session)]);
+    });
+
+    it("fall back on the loaded sessions until the server has sent the whole history", async () => {
+      const storage = memoryStorage();
+      const first = open(storage);
+      const session = study(first, "Before the update", 20);
+      await first.sync();
+      // As an earlier version of the app left the storage: a snapshot, but no activity.
+      storage.removeItem(STORAGE_KEYS.activity);
+
+      live.setOnline(false);
+      const offline = open(storage);
+      expect(offline.getState().activity).toBeNull();
+      expect(selectEntries(offline.getState())).toEqual([toEntry(session)]);
+
+      live.setOnline(true);
+      await offline.sync();
+      expect(offline.getState().activity?.entries).toEqual([toEntry(session)]);
+    });
+
+    it("are there at once on the next visit, even offline", async () => {
+      const storage = memoryStorage();
+      const store = open(storage);
+      study(store, "Cached", 40);
+      await store.sync();
+
+      live.setOnline(false);
+      const offline = open(storage);
+      expect(charted(offline)).toEqual([["Cached", 2400]]);
+
+      study(offline, "Offline work", 15);
+      expect(charted(offline)).toEqual([
+        ["Offline work", 900],
+        ["Cached", 2400],
+      ]);
+    });
+
+    it("refuse an answer that is not a history, keeping what they have", async () => {
+      const store = open();
+      study(store, "Good", 10);
+      await store.sync();
+      const before = store.getState().activity;
+
+      const broken = open(memoryStorage(), { ...live.api, activity: async () => ({ oops: true }) as never });
+      await broken.sync();
+      expect(broken.getState().sync).toEqual({ status: "error", reason: "unavailable" });
+      expect(broken.getState().activity).toBeNull();
+      expect(store.getState().activity).toBe(before);
+    });
+  });
+
+  describe("one day", () => {
+    it("is known completely when the loaded history reaches back beyond it", async () => {
+      // 70 sessions, one every ten minutes back from 07:20.
+      const all = Array.from({ length: 70 }, (_, i) => makeSession({ name: `#${i}`, minutesAgo: 100 + i * 10, minutes: 5 }));
+      await live.store.saveMany(all);
+      const store = open();
+      await store.sync();
+      const state = () => store.getState();
+      const names = (from: number, to: number) => selectRange(state(), from, to).sessions.map((session) => session.name);
+
+      // The first page holds #0 – #29: the last hour before 07:20 is covered …
+      const recent = selectRange(state(), T0 - 160 * MIN, T0 - 100 * MIN + 1);
+      expect(recent.complete).toBe(true);
+      expect(recent.sessions.map((session) => session.name)).toEqual(["#0", "#1", "#2", "#3", "#4", "#5", "#6"]);
+      // … but a range that reaches further back than the page may be missing sessions.
+      expect(selectRange(state(), T0 - 500 * MIN, T0).complete).toBe(false);
+      expect(selectRange(state(), T0 - 2000 * MIN, T0 - 1000 * MIN)).toEqual({ sessions: [], complete: false });
+
+      // Asking the server settles it.
+      const fetched = await store.loadRange(T0 - 500 * MIN, T0 - 395 * MIN);
+      expect(fetched.map((session) => session.name)).toEqual(["#30", "#31", "#32", "#33", "#34", "#35", "#36", "#37", "#38", "#39", "#40"]);
+      expect(fetched[0]).toEqual(all[30]);
+
+      // With every page loaded, everything is known.
+      await store.loadOlder();
+      await store.loadOlder();
+      expect(selectHasOlder(state())).toBe(false);
+      expect(selectRange(state(), T0 - 2000 * MIN, T0 - 1000 * MIN)).toEqual({ sessions: [], complete: true });
+      expect(names(T0 - 500 * MIN, T0 - 395 * MIN)).toEqual(fetched.map((session) => session.name));
+    });
+
+    it("includes sessions that are not uploaded yet", async () => {
+      await live.store.saveMany([makeSession({ name: "Uploaded", minutesAgo: 60, minutes: 20 })]);
+      const store = open();
+      await store.sync();
+      live.setOnline(false);
+      study(store, "Not yet", 10);
+
+      const today = selectRange(store.getState(), T0 - 2 * HOUR, T0 + HOUR);
+      expect(today.complete).toBe(true);
+      expect(today.sessions.map((session) => [session.name, session.pending])).toEqual([
+        ["Not yet", true],
+        ["Uploaded", false],
+      ]);
+    });
+
+    it("fetches a busy day in several requests, and passes on the breaks", async () => {
+      const day = T0 - 30 * 24 * HOUR;
+      const busy = Array.from({ length: 230 }, (_, i) =>
+        makeSession({
+          name: `#${i}`,
+          startedAt: new Date(day + i * MIN).toISOString(),
+          endedAt: new Date(day + i * MIN + 50 * SEC).toISOString(),
+          durationSeconds: 40,
+          breaks: [[10, 20]],
+        }),
+      );
+      for (let from = 0; from < busy.length; from += 100) await live.store.saveMany(busy.slice(from, from + 100));
+      await live.store.saveMany([makeSession({ name: "The day after", startedAt: new Date(day + 24 * HOUR).toISOString(), endedAt: new Date(day + 25 * HOUR).toISOString() })]);
+      const store = open();
+      await store.sync();
+      live.calls.length = 0;
+
+      const fetched = await store.loadRange(day, day + 24 * HOUR);
+      expect(live.calls).toEqual(["sessions", "sessions", "sessions"]);
+      expect(fetched).toEqual([...busy].reverse());
+    });
+
+    it("can delete a session that was looked up for its day, and the totals follow", async () => {
+      const all = Array.from({ length: 70 }, (_, i) => makeSession({ name: `#${i}`, minutesAgo: 100 + i * 10, minutes: 5 }));
+      await live.store.saveMany(all);
+      const store = open();
+      await store.sync();
+      expect(selectHistory(store.getState()).some((session) => session.id === all[60].id)).toBe(false);
+
+      const [found] = await store.loadRange(Date.parse(all[60].startedAt), Date.parse(all[60].startedAt) + 1);
+      expect(found).toEqual(all[60]);
+      await store.deleteSession(found.id);
+
+      expect((await serverSessions()).some((session) => session.id === found.id)).toBe(false);
+      expect(totals(store)).toMatchObject({ totalSeconds: 69 * 300, sessionCount: 69 });
+      expect(selectEntries(store.getState())).toHaveLength(69);
+      expect(chartedSeconds(store)).toBe(69 * 300);
+    });
+
+    it("says so when the server cannot be asked", async () => {
+      const store = open();
+      await store.sync();
+      live.setOnline(false);
+      await expect(store.loadRange(T0 - HOUR, T0)).rejects.toMatchObject({ code: "network_error" });
+      live.setOnline(true);
+      live.setDatabase("down");
+      await expect(store.loadRange(T0 - HOUR, T0)).rejects.toMatchObject({ status: 503 });
+    });
+  });
+
   describe("deleting", () => {
     it("removes a saved session from the server and from the totals", async () => {
       const store = open();
@@ -787,14 +1283,34 @@ describe("with a database", () => {
       advance(MIN);
       const remove = study(store, "Remove", 30);
       await store.sync();
+      expect(charted(store)).toEqual([
+        ["Remove", 1800],
+        ["Keep", 600],
+      ]);
 
       await store.deleteSession(remove.id);
       expect(await serverSessions()).toEqual([keep]);
       expect(totals(store)).toEqual({ totalSeconds: 600, todaySeconds: 600, sessionCount: 1 });
       expect(selectHistory(store.getState()).map((s) => s.name)).toEqual(["Keep"]);
+      // The charts follow at once, without waiting for the next sync.
+      expect(charted(store)).toEqual([["Keep", 600]]);
 
       await store.sync(); // the server agrees
       expect(totals(store)).toEqual({ totalSeconds: 600, todaySeconds: 600, sessionCount: 1 });
+      expect(charted(store)).toEqual([["Keep", 600]]);
+    });
+
+    it("takes a deleted session out of the cached charts as well", async () => {
+      const storage = memoryStorage();
+      const store = open(storage);
+      const remove = study(store, "Remove", 30);
+      advance(MIN);
+      study(store, "Keep", 10);
+      await store.sync();
+      await store.deleteSession(remove.id);
+
+      live.setOnline(false);
+      expect(charted(open(storage))).toEqual([["Keep", 600]]);
     });
 
     it("reports a failure and keeps the session", async () => {
@@ -881,6 +1397,7 @@ describe("with a database", () => {
       await store.deleteSession(all[34].id);
       expect(selectHistory(store.getState())).toHaveLength(34);
       expect(totals(store)).toMatchObject({ totalSeconds: 34 * 300, sessionCount: 34 });
+      expect(selectEntries(store.getState())).toHaveLength(34);
     });
   });
 
@@ -997,7 +1514,21 @@ describe("with a database", () => {
       for (const tab of [a, b]) {
         expect(totals(tab)).toEqual({ totalSeconds: 600, todaySeconds: 600, sessionCount: 1 });
         expect(selectHistory(tab.getState()).map((s) => s.name)).toEqual(["Quick one"]);
+        expect(charted(tab)).toEqual([["Quick one", 600]]);
       }
+    });
+
+    it("draw the same charts, whichever tab talked to the server", async () => {
+      const [a, b] = openTwo();
+      study(a, "From A", 10);
+      await a.sync();
+      expect(charted(b)).toEqual([["From A", 600]]);
+
+      advance(MIN);
+      const second = study(b, "From B", 20);
+      await b.sync();
+      await a.deleteSession(second.id);
+      for (const tab of [a, b]) expect(charted(tab)).toEqual([["From A", 600]]);
     });
   });
 });
@@ -1033,5 +1564,23 @@ describe("when the browser cannot store data", () => {
     await store.sync();
     expect(await serverSessions()).toEqual([session]);
     expect(totals(store)).toEqual({ totalSeconds: 900, todaySeconds: 900, sessionCount: 1 });
+    expect(charted(store)).toEqual([["Unsaved", 900]]);
+  });
+
+  it("does not raise the alarm when only the cache for the charts does not fit", async () => {
+    const items = memoryStorage();
+    const store = open({
+      ...items,
+      setItem(key, value) {
+        if (key === STORAGE_KEYS.activity) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+        items.setItem(key, value);
+      },
+    });
+    study(store, "Fits", 10);
+    await store.sync();
+
+    expect(store.getState().storageOk).toBe(true);
+    expect(charted(store)).toEqual([["Fits", 600]]);
+    expect(items.getItem(STORAGE_KEYS.activity)).toBeNull();
   });
 });

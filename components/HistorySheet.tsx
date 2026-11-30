@@ -1,15 +1,15 @@
 "use client";
 
-import { CloudOff, Hourglass, Timer, Trash2, TriangleAlert } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { Timer } from "lucide-react";
+import { AnimatePresence } from "motion/react";
 import { useMemo, useState } from "react";
 
 import { selectHasOlder, selectHistory, type HistoryItem } from "@/lib/client/tracker-store";
-import { dayLabel, formatDuration, spokenDuration, startOfDay, timeOfDay } from "@/lib/timer/format";
+import { dayLabel, formatDuration, startOfDay } from "@/lib/timer/format";
 
+import { SessionRow } from "./SessionRow";
 import { Sheet } from "./Sheet";
 import { useNow, useStore, useTracker } from "./tracker";
-import { easeOut } from "./ui";
 
 interface Day {
   start: number;
@@ -30,110 +30,6 @@ function groupByDay(sessions: HistoryItem[]): Day[] {
     }
   }
   return days;
-}
-
-function Row({ session, flagPending }: { session: HistoryItem; flagPending: boolean }) {
-  const store = useStore();
-  const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const Icon = session.mode === "pomodoro" ? Hourglass : Timer;
-
-  async function remove() {
-    setBusy(true);
-    setFailed(false);
-    try {
-      await store.deleteSession(session.id);
-    } catch {
-      setFailed(true);
-      setBusy(false);
-      setConfirming(false);
-    }
-  }
-
-  const started = Date.parse(session.startedAt);
-  const ended = Date.parse(session.endedAt);
-
-  return (
-    <motion.li
-      layout
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, height: 0, marginTop: 0, marginBottom: 0 }}
-      transition={{ duration: 0.3, ease: easeOut }}
-      className="group overflow-hidden"
-    >
-      <div className="flex items-center gap-3.5 rounded-2xl px-3 py-3 transition-colors duration-200 hover:bg-white/[0.06]">
-        <Icon className="size-4 shrink-0 text-white/35" strokeWidth={1.6} aria-hidden="true" />
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[15px] text-white/90">{session.name}</p>
-          <p className="mt-0.5 flex items-center gap-1.5 text-xs text-white/45 tabular-nums">
-            <span>
-              {timeOfDay(started)} – {timeOfDay(ended)}
-            </span>
-            {session.pomodorosCompleted > 0 && (
-              <span>
-                · {session.pomodorosCompleted} {session.pomodorosCompleted === 1 ? "round" : "rounds"}
-              </span>
-            )}
-            {session.rejected ? (
-              <span className="inline-flex items-center gap-1 text-amber-200/80" title="The server did not accept this session. It is kept on this device.">
-                · <TriangleAlert className="size-3" aria-hidden="true" /> Only on this device
-              </span>
-            ) : (
-              flagPending &&
-              session.pending && (
-                <span className="inline-flex items-center gap-1" title="Not uploaded to the database yet">
-                  · <CloudOff className="size-3" aria-hidden="true" /> Not synced yet
-                </span>
-              )
-            )}
-          </p>
-          {failed && (
-            <p role="alert" className="mt-1 text-xs text-rose-300">
-              Couldn’t delete this session. Check your connection and try again.
-            </p>
-          )}
-        </div>
-
-        {confirming ? (
-          <div className="flex shrink-0 items-center gap-1 text-xs">
-            <button
-              type="button"
-              className="rounded-full bg-rose-400/90 px-3 py-1.5 font-medium text-ink transition-colors hover:bg-rose-300 disabled:opacity-60"
-              disabled={busy}
-              onClick={remove}
-            >
-              {busy ? "Deleting…" : "Delete"}
-            </button>
-            <button
-              type="button"
-              className="rounded-full px-2.5 py-1.5 text-white/60 transition-colors hover:text-white"
-              disabled={busy}
-              onClick={() => setConfirming(false)}
-            >
-              Keep
-            </button>
-          </div>
-        ) : (
-          <>
-            <span className="shrink-0 text-sm text-white/75 tabular-nums" aria-label={spokenDuration(session.durationSeconds)}>
-              {formatDuration(session.durationSeconds)}
-            </span>
-            <button
-              type="button"
-              aria-label={`Delete session ${session.name}`}
-              title="Delete"
-              className="-mr-1 grid size-8 shrink-0 place-items-center rounded-full text-white/30 transition-all duration-200 hover:bg-white/10 hover:text-rose-200 focus-visible:text-white sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100"
-              onClick={() => setConfirming(true)}
-            >
-              <Trash2 className="size-[15px]" strokeWidth={1.7} aria-hidden="true" />
-            </button>
-          </>
-        )}
-      </div>
-    </motion.li>
-  );
 }
 
 export function HistorySheet({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -185,7 +81,7 @@ export function HistorySheet({ open, onClose }: { open: boolean; onClose: () => 
               <ul>
                 <AnimatePresence initial={false}>
                   {day.sessions.map((session) => (
-                    <Row key={session.id} session={session} flagPending={usesDatabase} />
+                    <SessionRow key={session.id} session={session} flagPending={usesDatabase} />
                   ))}
                 </AnimatePresence>
               </ul>

@@ -1,6 +1,7 @@
 import { DEFAULT_POMODORO, type PomodoroSettings } from "../timer/engine";
 import { TIMER_MODES, type TimerMode } from "../types";
 import { normalizeMediaUrl } from "./media-probe";
+import { sanitizeYouTubeSource, type YouTubeSource } from "./youtube";
 
 /** The built-in animated backdrops, in the order the settings panel shows them. */
 export const PRESETS = [
@@ -33,6 +34,13 @@ export interface Settings {
   muted: boolean;
   /** Volume of a background video, 0 – 1. */
   volume: number;
+  /** The YouTube player. */
+  player: {
+    /** The playlist or video that was chosen last; `null` until one is. */
+    source: YouTubeSource | null;
+    /** Whether the player is on screen. */
+    open: boolean;
+  };
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -43,6 +51,7 @@ export const DEFAULT_SETTINGS: Settings = {
   dim: 0.35,
   muted: true,
   volume: 0.6,
+  player: { source: null, open: false },
 };
 
 /** Allowed ranges for the Pomodoro numbers, shared by the settings UI. */
@@ -94,6 +103,7 @@ function background(value: unknown): Background {
 export function sanitizeSettings(value: unknown): Settings {
   const input = isRecord(value) ? value : {};
   const pomodoro = isRecord(input.pomodoro) ? input.pomodoro : {};
+  const player = isRecord(input.player) ? input.player : {};
   const limits = POMODORO_LIMITS;
   const defaults = DEFAULT_SETTINGS;
 
@@ -135,5 +145,9 @@ export function sanitizeSettings(value: unknown): Settings {
     dim: number(input.dim, defaults.dim, 0, MAX_DIM),
     muted: boolean(input.muted, defaults.muted),
     volume: number(input.volume, defaults.volume, 0, 1),
+    player: {
+      source: sanitizeYouTubeSource(player.source),
+      open: boolean(player.open, defaults.player.open),
+    },
   };
 }
