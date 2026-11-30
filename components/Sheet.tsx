@@ -24,7 +24,8 @@ function useWideScreen(): boolean {
 }
 
 /**
- * A panel that slides in from the right (from the bottom on phones).
+ * A panel that slides in from the right (from the bottom on phones). A `wide`
+ * one takes the middle of the screen instead, for content that needs the room.
  *
  * It behaves as a modal dialog: focus moves into it, Escape and the backdrop
  * close it, and focus returns to where it was. The page behind is made `inert`
@@ -34,17 +35,23 @@ export function Sheet({
   open,
   onClose,
   title,
+  size = "narrow",
   children,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
+  size?: "narrow" | "wide";
   children: ReactNode;
 }) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const wide = useWideScreen();
-  const hidden = wide ? { opacity: 0, x: 56, y: 0 } : { opacity: 1, x: 0, y: "100%" };
+  const hidden = !wide
+    ? { opacity: 1, x: 0, y: "100%" }
+    : size === "wide"
+      ? { opacity: 0, x: 0, y: 28 }
+      : { opacity: 0, x: 56, y: 0 };
 
   useEffect(() => {
     if (!open) return;
@@ -70,7 +77,7 @@ export function Sheet({
   return (
     <AnimatePresence>
       {open && (
-        <SheetLayer title={title} titleId={titleId} panelRef={panelRef} hidden={hidden} onClose={onClose}>
+        <SheetLayer title={title} titleId={titleId} panelRef={panelRef} hidden={hidden} size={size} onClose={onClose}>
           {children}
         </SheetLayer>
       )}
@@ -83,6 +90,7 @@ function SheetLayer({
   titleId,
   panelRef,
   hidden,
+  size,
   onClose,
   children,
 }: {
@@ -90,6 +98,7 @@ function SheetLayer({
   titleId: string;
   panelRef: RefObject<HTMLDivElement | null>;
   hidden: { opacity: number; x: number; y: number | string };
+  size: "narrow" | "wide";
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -115,10 +124,13 @@ function SheetLayer({
         tabIndex={-1}
         className={[
           "glass absolute flex flex-col outline-none",
-          // Phones: a sheet from the bottom. Larger screens: a panel on the right.
-          "inset-x-0 bottom-0 max-h-[88dvh] rounded-t-[28px] pb-[env(safe-area-inset-bottom)]",
-          "sm:inset-x-auto sm:top-3 sm:right-3 sm:bottom-3 sm:max-h-none sm:w-[26.5rem] sm:rounded-[28px] sm:pb-0",
-          "bg-[rgb(10_13_22/0.78)]",
+          // Phones: a sheet from the bottom.
+          "inset-x-0 bottom-0 rounded-t-[28px] pb-[env(safe-area-inset-bottom)]",
+          // Larger screens: a panel on the right, or a wide one in the middle.
+          size === "wide"
+            ? "max-h-[94dvh] sm:inset-3 sm:mx-auto sm:max-h-none sm:max-w-[70rem] sm:rounded-[28px] sm:pb-0"
+            : "max-h-[88dvh] sm:inset-x-auto sm:top-3 sm:right-3 sm:bottom-3 sm:max-h-none sm:w-[26.5rem] sm:rounded-[28px] sm:pb-0",
+          size === "wide" ? "bg-[rgb(10_13_22/0.86)]" : "bg-[rgb(10_13_22/0.78)]",
         ].join(" ")}
         initial={hidden}
         animate={{ opacity: 1, x: 0, y: 0 }}

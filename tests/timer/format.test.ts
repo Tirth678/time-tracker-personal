@@ -5,8 +5,11 @@ import {
   durationParts,
   formatClock,
   formatDuration,
+  fromDateInput,
+  roughDuration,
   spokenDuration,
   startOfDay,
+  toDateInput,
 } from "../../lib/timer/format";
 
 describe("formatClock", () => {
@@ -74,5 +77,39 @@ describe("days", () => {
     expect(dayLabel(new Date(2026, 10, 3).getTime(), now)).toMatch(/3/);
     expect(dayLabel(new Date(2026, 10, 3).getTime(), now)).not.toMatch(/2026/);
     expect(dayLabel(new Date(2025, 11, 31).getTime(), now)).toMatch(/2025/);
+  });
+});
+
+describe("roughDuration", () => {
+  it("leaves the seconds out from a minute on", () => {
+    expect(roughDuration(0)).toBe("0s");
+    expect(roughDuration(45)).toBe("45s");
+    expect(roughDuration(59.4)).toBe("59s");
+    expect(roughDuration(60)).toBe("1m");
+    expect(roughDuration(5 * 60 + 29)).toBe("5m");
+    expect(roughDuration(5 * 60 + 30)).toBe("6m");
+    expect(roughDuration(59 * 60 + 40)).toBe("1h");
+    expect(roughDuration(3600)).toBe("1h");
+    expect(roughDuration(3600 + 5 * 60)).toBe("1h 05m");
+    expect(roughDuration(3 * 3600 - 20)).toBe("3h");
+    expect(roughDuration(1234 * 3600 + 30 * 60)).toBe("1,234h 30m");
+    expect(roughDuration(-5)).toBe("0s");
+  });
+});
+
+describe("dates in a date field", () => {
+  it("are written and read in local time", () => {
+    const day = new Date(2026, 10, 5).getTime();
+    expect(toDateInput(day)).toBe("2026-11-05");
+    expect(toDateInput(new Date(2026, 10, 5, 23, 59, 59).getTime())).toBe("2026-11-05");
+    expect(toDateInput(new Date(2026, 0, 1).getTime())).toBe("2026-01-01");
+    expect(fromDateInput("2026-11-05")).toBe(day);
+    expect(fromDateInput(toDateInput(new Date(2028, 1, 29, 18).getTime()))).toBe(new Date(2028, 1, 29).getTime());
+  });
+
+  it("are refused when they are not dates", () => {
+    for (const value of ["", "2026-11", "05/11/2026", "2026-02-31", "2026-13-01", "2026-00-10", "abcd-ef-gh", "2026-11-05T10:00"]) {
+      expect(fromDateInput(value)).toBeNull();
+    }
   });
 });

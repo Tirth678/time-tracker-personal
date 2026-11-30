@@ -1,10 +1,12 @@
 "use client";
 
 import {
+  ChartNoAxesColumn,
   CloudCheck,
   CloudOff,
   HardDrive,
   History,
+  ListMusic,
   LoaderCircle,
   SlidersHorizontal,
   TriangleAlert,
@@ -12,7 +14,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
-import { use, useCallback, useEffect, useState } from "react";
+import { use, useCallback, useEffect, useRef, useState } from "react";
 import { browser } from "react-dom";
 
 import { createApi } from "@/lib/client/api";
@@ -20,6 +22,7 @@ import { playChime, prepareChime } from "@/lib/client/chime";
 import { clock } from "@/lib/client/clock";
 import { browserStorage } from "@/lib/client/storage";
 import { createTrackerStore, selectUnsyncedCount } from "@/lib/client/tracker-store";
+import { sourceKey } from "@/lib/youtube";
 import { clampName, isRunning, phaseElapsedMs, phaseRemainingMs } from "@/lib/timer/engine";
 import { formatClock, formatDuration, timeOfDay } from "@/lib/timer/format";
 import { TIMER_MODES } from "@/lib/types";
@@ -28,7 +31,8 @@ import { Background } from "./Background";
 import { Brand } from "./Brand";
 import { Controls, primaryActionFor, type PrimaryAction } from "./Controls";
 import { HistorySheet } from "./HistorySheet";
-import { MusicPlayer } from "./MusicPlayer";
+import { PlayerDock, type Playback } from "./PlayerDock";
+import { ProgressSheet } from "./ProgressSheet";
 import { SessionName } from "./SessionName";
 import { SettingsSheet } from "./SettingsSheet";
 import { StatsDock } from "./StatsDock";
@@ -204,6 +208,9 @@ const KEY_HINTS: Record<PrimaryAction, string | null> = {
   "skip-break": null,
 };
 
+/** The round buttons of the header: a little smaller on narrow phones, where all of them must fit in one row. */
+const HEADER_BUTTON = "max-[416px]:size-9";
+
 function Shell() {
   const store = useStore();
   const timer = useTracker((state) => state.timer);
@@ -214,7 +221,19 @@ function Shell() {
     (state) => state.settings.background.kind !== "preset" && state.settings.background.media === "video",
   );
 
-  const [panel, setPanel] = useState<"history" | "settings" | null>(null);
+  const player = useTracker((state) => state.settings.player);
+
+  const [panel, setPanel] = useState<"progress" | "history" | "settings" | null>(null);
+  // The YouTube player that was started, if any. It is for one playlist: once another is chosen, here or on
+  // another device, it is over, and does not come back to life when the first one is chosen again.
+  const [started, setStarted] = useState<Playback | null>(null);
+  const chosen = player.source === null ? null : sourceKey(player.source);
+  if (started !== null && started.key !== chosen) setStarted(null);
+  const playback = started !== null && started.key === chosen ? started : null;
+  // Opened by hand with a mouse: the cursor goes straight to the link field. (On a phone that would bring up the keyboard unasked.)
+  const [focusPlayerLink, setFocusPlayerLink] = useState(false);
+  const playerToggle = useRef<HTMLButtonElement>(null);
+  const focusPlayerToggle = useCallback(() => playerToggle.current?.focus({ preventScroll: true }), []);
   const [backgroundFailed, setBackgroundFailed] = useState(false);
   const [backgroundAttempt, setBackgroundAttempt] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -354,6 +373,7 @@ function Shell() {
               <IconButton
                 label={muted ? "Turn video sound on" : "Mute video"}
                 aria-pressed={!muted}
+                className={HEADER_BUTTON}
                 onClick={() => store.updateSettings({ muted: !muted })}
               >
                 {muted ? (
@@ -363,10 +383,32 @@ function Shell() {
                 )}
               </IconButton>
             )}
-            <IconButton label="History" aria-haspopup="dialog" onClick={() => setPanel("history")}>
+            <IconButton
+              ref={playerToggle}
+              label={player.open ? "Hide the YouTube player" : playback ? "Show the YouTube player" : "YouTube player"}
+              aria-pressed={player.open}
+              className={`relative ${HEADER_BUTTON}`}
+              onClick={() => {
+                setFocusPlayerLink(window.matchMedia("(hover: hover) and (pointer: fine)").matches);
+                store.setPlayerOpen(!player.open);
+              }}
+            >
+              <ListMusic className="size-[18px]" strokeWidth={1.7} aria-hidden="true" />
+              {/* A light for the player that keeps playing out of sight. */}
+              {playback && !player.open && (
+                <span
+                  className="absolute top-2 right-2 size-1.5 animate-breathe rounded-full bg-emerald-300 max-[416px]:top-1.5 max-[416px]:right-1.5"
+                  aria-hidden="true"
+                />
+              )}
+            </IconButton>
+            <IconButton label="Progress" aria-haspopup="dialog" className={HEADER_BUTTON} onClick={() => setPanel("progress")}>
+              <ChartNoAxesColumn className="size-[18px]" strokeWidth={1.7} aria-hidden="true" />
+            </IconButton>
+            <IconButton label="History" aria-haspopup="dialog" className={HEADER_BUTTON} onClick={() => setPanel("history")}>
               <History className="size-[18px]" strokeWidth={1.7} aria-hidden="true" />
             </IconButton>
-            <IconButton label="Settings" aria-haspopup="dialog" onClick={() => setPanel("settings")}>
+            <IconButton label="Settings" aria-haspopup="dialog" className={HEADER_BUTTON} onClick={() => setPanel("settings")}>
               <SlidersHorizontal className="size-[18px]" strokeWidth={1.7} aria-hidden="true" />
             </IconButton>
           </motion.div>
@@ -432,14 +474,19 @@ function Shell() {
         </main>
 
         <footer className="flex shrink-0 justify-center px-3 pt-1 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:pb-7 compact:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-          <div className="flex w-full max-w-xl flex-col items-center gap-3">
-            <MusicPlayer />
-            <StatsDock delay={0.55} />
-          </div>
+          <StatsDock delay={0.55} />
         </footer>
       </div>
 
+      <PlayerDock
+        playback={playback}
+        blocked={panel !== null}
+        focusLink={focusPlayerLink}
+        onPlayback={setStarted}
+        onHidden={focusPlayerToggle}
+      />
       <NoticeToast notice={notice} onDone={clearNotice} />
+      <ProgressSheet open={panel === "progress"} onClose={closePanel} />
       <HistorySheet open={panel === "history"} onClose={closePanel} />
       <SettingsSheet
         open={panel === "settings"}

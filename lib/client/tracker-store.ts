@@ -4,11 +4,14 @@
  * Everything is kept in the browser first ("local-first"): the running timer,
  * the settings and every finished session live in localStorage, so the app
  * works with no database and offline. When the API reports a database, the
- * finished sessions are uploaded and the totals come from the server.
+ * finished sessions are uploaded and the totals come from the server. One
+ * setting is shared through the database as well: what the YouTube player
+ * plays (see `uploadPlaylist` and `adoptPlaylist`).
  *
  * Invariant: `local` holds exactly the finished sessions that the cached
  * server snapshot `remote` does not include. The total shown to the user is
- * therefore always `remote.stats + local`, with nothing counted twice.
+ * therefore always `remote.stats + local`, with nothing counted twice. The
+ * same goes for `activity`, which is always fetched together with `remote`.
  */
 
 import {
@@ -23,15 +26,19 @@ import {
   type ActiveTimer,
   type Phase,
 } from "../timer/engine";
+import { normalizeBreaks } from "../breaks";
+import { decodeActivity, encodeActivity, entryKey, toEntry, type SessionEntry } from "../insights";
 import { startOfDay } from "../timer/format";
 import {
   EARLIEST_SESSION_START_MS,
   MAX_POMODOROS_COMPLETED,
+  MAX_SESSION_BREAKS,
   TIMER_MODES,
   type StudySession,
   type StudyStats,
   type TimerMode,
 } from "../types";
+import { canonicalLink, fromReference, sourceKey, type YouTubeSource } from "../youtube";
 import { ApiError, type TrackerApi } from "./api";
 import { newId as randomId } from "./id";
 import { sanitizeSettings, type Settings } from "./settings";
@@ -43,10 +50,14 @@ export const STORAGE_KEYS = {
   sessions: "study-tracker:sessions:v1",
   /** When a page last saw the stopwatch running: a heartbeat. */
   seen: "study-tracker:seen:v1",
+  /** The server's whole history in short form. Only a cache: losing it costs nothing. */
+  activity: "study-tracker:activity:v1",
 } as const;
 
 /** Sessions fetched per page of history. */
 export const PAGE_SIZE = 30;
+/** Sessions fetched per request when a single day is looked up. */
+const RANGE_PAGE_SIZE = 100;
 /** Sessions uploaded per request (the API accepts up to 200). */
 const UPLOAD_BATCH = 100;
 /** How long a successful sync is considered fresh when the tab regains focus. */
@@ -76,6 +87,18 @@ export interface RemoteSnapshot {
   nextCursor: string | null;
 }
 
+/**
+ * Every session the server has, reduced to start, length and name: what the
+ * charts are drawn from. Cached like `remote`, and requested together with it.
+ */
+export interface ActivitySnapshot {
+  requestedAt: number;
+  /** Newest first. */
+  entries: SessionEntry[];
+  /** The server has more sessions than it sends in one answer: the oldest are missing. */
+  truncated: boolean;
+}
+
 export type SyncState =
   | { status: "idle" }
   | { status: "syncing" }
@@ -93,6 +116,8 @@ export interface TrackerState {
   remote: RemoteSnapshot | null;
   /** Older pages of history, loaded on demand. Never persisted. */
   older: { sessions: StudySession[]; nextCursor: string | null } | null;
+  /** `null` until the server has answered once (and for good without a database). */
+  activity: ActivitySnapshot | null;
   sync: SyncState;
   /**
    * Set when the stopwatch kept running while nobody was looking: the page was
@@ -131,6 +156,13 @@ export interface TrackerStore {
   discardAwayTime(): void;
 
   updateSettings(patch: Partial<Settings>): void;
+  /**
+   * Chooses what the YouTube player plays (`null` forgets it). With a database
+   * the choice is stored there, so that every device has it.
+   */
+  choosePlaylist(source: YouTubeSource | null): void;
+  /** Shows or hides the YouTube player. */
+  setPlayerOpen(open: boolean): void;
 
   /** Uploads unsaved sessions and refreshes the totals. Never rejects. */
   sync(): Promise<void>;
@@ -142,8 +174,15 @@ export interface TrackerStore {
   syncAfresh(): Promise<void>;
   /** Syncs if the last result is old, failed, or from a previous day. */
   syncIfStale(): void;
+  /** Rejects when the server could not be told (the session is then kept). */
   deleteSession(id: string): Promise<void>;
   loadOlder(): Promise<void>;
+  /**
+   * Fetches the sessions that started in `[from, to)` from the server, newest
+   * first, for when `selectRange` cannot tell whether it knows them all.
+   * Rejects when the server cannot be reached.
+   */
+  loadRange(from: number, to: number): Promise<StudySession[]>;
 
   /** Re-reads a slice after another tab changed it. */
   reload(storageKey: string | null): void;
@@ -209,6 +248,27 @@ function sanitizeTimer(value: unknown): ActiveTimer | null {
     lastActiveAt,
     focusMs: value.focusMs as number,
     pomodorosCompleted: value.pomodorosCompleted as number,
+    ...sanitizeTimerBreaks(value, phase === "focus" && runningSince !== null),
+  };
+}
+
+/**
+ * The record of pauses and breaks of a stored timer. A timer written by an
+ * earlier version has none; a damaged record is dropped rather than trusted,
+ * and the finished session then simply carries no breaks.
+ */
+function sanitizeTimerBreaks(value: UnknownRecord, focusing: boolean): Pick<ActiveTimer, "breaks" | "restingSince"> {
+  const { breaks, restingSince } = value;
+  const isInterval = (item: unknown) =>
+    Array.isArray(item) && item.length === 2 && isClockTime(item[0]) && isClockTime(item[1]) && item[1] >= item[0];
+
+  if (!Array.isArray(breaks) || breaks.length > MAX_SESSION_BREAKS || !breaks.every(isInterval)) return {};
+  // While studying nothing is open; otherwise the moment studying stopped has to be known.
+  if (focusing ? restingSince !== null && restingSince !== undefined : !isClockTime(restingSince)) return {};
+
+  return {
+    breaks: breaks.map(([from, to]: [number, number]): [number, number] => [from, to]),
+    restingSince: focusing ? null : (restingSince as number),
   };
 }
 
@@ -229,6 +289,7 @@ function sanitizeSession(value: unknown): LocalSession | null {
   if (spanMs < 0) return null;
   // Time studied can never exceed the time that passed (the server insists on that too).
   const longestSeconds = Math.floor(spanMs / 1000) + DURATION_TOLERANCE_SECONDS;
+  const breaks = normalizeBreaks(value.breaks, spanMs / 1000);
   return {
     id,
     name,
@@ -239,6 +300,7 @@ function sanitizeSession(value: unknown): LocalSession | null {
     pomodorosCompleted: isCount(pomodorosCompleted)
       ? Math.min(Math.floor(pomodorosCompleted), MAX_POMODOROS_COMPLETED)
       : 0,
+    ...(breaks ? { breaks } : {}),
     ...(value.synced === true ? { synced: true as const } : {}),
     ...(value.rejected === true ? { rejected: true as const } : {}),
   };
@@ -293,8 +355,8 @@ function samePage(a: RemoteSnapshot | null, b: RemoteSnapshot | null): boolean {
 }
 
 function toStudySession(session: LocalSession): StudySession {
-  const { id, name, mode, startedAt, endedAt, durationSeconds, pomodorosCompleted } = session;
-  return { id, name, mode, startedAt, endedAt, durationSeconds, pomodorosCompleted };
+  const { id, name, mode, startedAt, endedAt, durationSeconds, pomodorosCompleted, breaks } = session;
+  return { id, name, mode, startedAt, endedAt, durationSeconds, pomodorosCompleted, ...(breaks ? { breaks } : {}) };
 }
 
 // ───────────────────────────── selectors ─────────────────────────────
@@ -358,6 +420,47 @@ export function selectUnsyncedCount(state: Pick<TrackerState, "local">): number 
   return state.local.filter((session) => session.synced !== true).length;
 }
 
+/**
+ * Every session as the statistics need it: what the server reported, plus the
+ * sessions it does not know yet.
+ */
+export function selectEntries(state: Pick<TrackerState, "local" | "remote" | "older" | "activity">): SessionEntry[] {
+  // Without the full list (the server has not answered yet), the loaded pages are the best there is.
+  const remote =
+    state.activity?.entries ?? [...(state.remote?.sessions ?? []), ...(state.older?.sessions ?? [])].map(toEntry);
+  if (state.local.length === 0) return remote;
+
+  // Belt and braces, as for the totals: a session the server reported is never added again.
+  const known = new Set(remote.map(entryKey));
+  return [...remote, ...state.local.map(toEntry).filter((entry) => !known.has(entryKey(entry)))];
+}
+
+/**
+ * The loaded sessions that started in `[from, to)`, newest first. `complete`
+ * is false when the server may have more of them: the history is loaded a page
+ * at a time, and the pages may not reach that far back yet.
+ */
+export function selectRange(
+  state: Pick<TrackerState, "local" | "remote" | "older">,
+  from: number,
+  to: number,
+): { sessions: HistoryItem[]; complete: boolean } {
+  const within = (session: StudySession) => {
+    const started = Date.parse(session.startedAt);
+    return started >= from && started < to;
+  };
+  const loaded = [...(state.remote?.sessions ?? []), ...(state.older?.sessions ?? [])];
+  // Pages are loaded newest first without gaps: one session from before the range means the range is covered.
+  const complete = !selectHasOlder(state) || loaded.some((session) => Date.parse(session.startedAt) < from);
+
+  return { sessions: selectHistory(state).filter(within), complete };
+}
+
+/** The session in progress, as it would be stored if it ended now (`null` when it is too short to keep). */
+export function selectLiveSession(state: Pick<TrackerState, "timer" | "settings">, now: number): StudySession | null {
+  return state.timer ? finishTimer(completePhase(state.timer, state.settings.pomodoro, now), now) : null;
+}
+
 /** Distinct names of recent sessions, newest first, for suggestions. */
 export function selectRecentNames(state: Pick<TrackerState, "local" | "remote" | "older">, limit = 8): string[] {
   const names = new Set<string>();
@@ -390,12 +493,34 @@ export function createTrackerStore({
   const loadTimer = () => sanitizeTimer(json.read(STORAGE_KEYS.timer));
   const loadSessions = () => sanitizeSessionsData(json.read(STORAGE_KEYS.sessions));
 
+  function loadActivity(): ActivitySnapshot | null {
+    const stored = json.read(STORAGE_KEYS.activity);
+    const decoded = decodeActivity(stored);
+    if (!decoded) return null;
+    const { requestedAt } = stored as { requestedAt?: unknown };
+    return { requestedAt: isNumber(requestedAt) ? requestedAt : 0, ...decoded };
+  }
+
+  /** Best effort: it is a cache, so a full storage is no reason to alarm anyone. */
+  function saveActivity(activity: ActivitySnapshot): void {
+    const { requestedAt, entries, truncated } = activity;
+    try {
+      storage.setItem(STORAGE_KEYS.activity, JSON.stringify({ requestedAt, ...encodeActivity(entries, truncated) }));
+    } catch {
+      try {
+        // Better none than one that is out of date.
+        storage.removeItem(STORAGE_KEYS.activity);
+      } catch {}
+    }
+  }
+
   let state: TrackerState = {
     settings: loadSettings(),
     timer: loadTimer(),
     draftName: "",
     ...loadSessions(),
     older: null,
+    activity: loadActivity(),
     sync: { status: "idle" },
     away: null,
     storageOk: true,
@@ -548,14 +673,78 @@ export function createTrackerStore({
     }
   }
 
+  /** Whether two choices for the player are the same playlist or video (or both none). */
+  const samePlaylist = (a: YouTubeSource | null, b: YouTubeSource | null): boolean =>
+    a === null || b === null ? a === b : sourceKey(a) === sourceKey(b);
+
+  /** Whether the server turned the request itself down (as opposed to not answering, or failing). */
+  const turnedDown = (err: unknown): err is ApiError => err instanceof ApiError && err.status >= 400 && err.status < 500;
+
+  /** Stores the playlist that was chosen on this device, or its removal, in the database. */
+  async function uploadPlaylist(): Promise<void> {
+    const { source, unsaved } = state.settings.player;
+    if (!unsaved) return;
+
+    try {
+      if (source) await api.savePlaylist(canonicalLink(source));
+      else await api.deletePlaylist();
+    } catch (err) {
+      if (!turnedDown(err)) throw err;
+      // Nothing to remove is as good as removed. Any other refusal is not
+      // worth failing the whole sync for: the choice stays here and is offered again next time.
+      if (source !== null || err.status !== 404) return;
+    }
+    const storedAt = Date.now();
+    // Unless another choice was made while this one was on its way.
+    changeSettings((settings) =>
+      settings.player.unsaved && samePlaylist(settings.player.source, source)
+        ? { ...settings, player: { ...settings.player, unsaved: false, asOf: storedAt } }
+        : settings,
+    );
+  }
+
+  /**
+   * Takes over the playlist the database holds: the one that was chosen on
+   * another device. `requestedAt` is when the database was asked.
+   */
+  function adoptPlaylist(source: YouTubeSource | null, requestedAt: number): void {
+    const differs = (settings: Settings) => {
+      const { unsaved, asOf } = settings.player;
+      // A choice that waits to be stored counts for more than the answer.
+      if (unsaved) return false;
+      // So does what the database stored or handed out after this answer was
+      // asked for: another tab can be ahead. (A moment that is yet to come was
+      // written down by a clock that was wrong, and says nothing.)
+      if (asOf > requestedAt && asOf <= Date.now()) return false;
+      return !samePlaylist(settings.player.source, source);
+    };
+    if (!differs(state.settings)) return;
+    changeSettings((settings) =>
+      differs(settings) ? { ...settings, player: { ...settings.player, source, asOf: requestedAt } } : settings,
+    );
+  }
+
   async function download(): Promise<void> {
     // Whatever the server confirmed before this request is part of its answer.
     const included = new Set(state.local.filter((session) => session.synced).map((session) => session.id));
     const requestedAt = Date.now();
     const todayStart = new Date(startOfDay(requestedAt)).toISOString();
 
-    const [stats, page] = await Promise.all([api.stats(todayStart), api.sessions({ limit: PAGE_SIZE })]);
-    if (!isStats(stats) || !isRecord(page) || !Array.isArray(page.sessions)) {
+    const [stats, page, log, playlist] = await Promise.all([
+      api.stats(todayStart),
+      api.sessions({ limit: PAGE_SIZE }),
+      api.activity(),
+      // A server that refuses to say (one from before playlists were stored) leaves the choice as it is here.
+      api.playlist().then(
+        (value) => ({ known: true as const, value }),
+        (err: unknown) => {
+          if (turnedDown(err)) return { known: false as const };
+          throw err;
+        },
+      ),
+    ]);
+    const decoded = decodeActivity(log);
+    if (!isStats(stats) || !isRecord(page) || !Array.isArray(page.sessions) || !decoded) {
       throw new ApiError(200, "bad_response", "The server sent an unreadable response.");
     }
 
@@ -567,17 +756,41 @@ export function createTrackerStore({
       nextCursor: typeof page.nextCursor === "string" ? page.nextCursor : null,
     };
 
+    // Another tab may have stored an answer that was requested after ours: the newer one stays.
+    const cached = loadActivity();
+    let activity: ActivitySnapshot = { requestedAt, ...decoded };
+    if (cached && cached.requestedAt > requestedAt) activity = cached;
+    else saveActivity(activity);
+
     // Snapshot and local list change in one update, so the total on screen
     // never dips or double-counts.
     let firstPageChanged = true;
-    changeSessions((data) => {
-      // Another tab may have stored a snapshot that was requested after ours.
-      const remote = data.remote !== null && data.remote.requestedAt > requestedAt ? data.remote : snapshot;
-      firstPageChanged = !samePage(state.remote, remote);
-      return { remote, local: data.local.filter((session) => !included.has(session.id)) };
-    });
+    changeSessions(
+      (data) => {
+        const remote = data.remote !== null && data.remote.requestedAt > requestedAt ? data.remote : snapshot;
+        firstPageChanged = !samePage(state.remote, remote);
+        return { remote, local: data.local.filter((session) => !included.has(session.id)) };
+      },
+      { activity },
+    );
     // Older pages continue from the first one, so they are only valid while it is unchanged.
     set({ sync: { status: "synced" }, ...(firstPageChanged ? { older: null } : {}) });
+
+    if (playlist.known) {
+      adoptPlaylist(isRecord(playlist.value) ? fromReference(playlist.value.playlistId) : null, requestedAt);
+    }
+  }
+
+  /** Takes a deleted session out of the cached activity, so the charts follow at once. */
+  function withoutEntry(session: StudySession): Partial<TrackerState> {
+    const activity = state.activity;
+    const key = entryKey(toEntry(session));
+    const index = activity ? activity.entries.findIndex((entry) => entryKey(entry) === key) : -1;
+    if (!activity || index === -1) return {};
+
+    const next = { ...activity, entries: activity.entries.filter((_, position) => position !== index) };
+    saveActivity(next);
+    return { activity: next };
   }
 
   async function syncOnce(): Promise<void> {
@@ -601,6 +814,8 @@ export function createTrackerStore({
 
       if (disposed) return;
       await upload();
+      if (disposed) return;
+      await uploadPlaylist();
       if (disposed) return;
       await download();
       failures = 0;
@@ -743,6 +958,21 @@ export function createTrackerStore({
       changeSettings((settings) => sanitizeSettings({ ...settings, ...patch }));
     },
 
+    choosePlaylist(source) {
+      changeSettings((settings) =>
+        sanitizeSettings({
+          ...settings,
+          // A new choice is put on screen; forgetting it leaves the player where it is.
+          player: { ...settings.player, source, open: source !== null || settings.player.open, unsaved: true },
+        }),
+      );
+      void sync();
+    },
+
+    setPlayerOpen(open) {
+      changeSettings((settings) => ({ ...settings, player: { ...settings.player, open } }));
+    },
+
     sync,
 
     syncAfresh() {
@@ -765,7 +995,10 @@ export function createTrackerStore({
 
       const local = state.local.find((session) => session.id === id);
       if (local && !local.synced) {
-        changeSessions((data) => ({ ...data, local: data.local.filter((session) => session.id !== id) }));
+        changeSessions(
+          (data) => ({ ...data, local: data.local.filter((session) => session.id !== id) }),
+          withoutEntry(local),
+        );
         // An earlier upload may have reached the server without us hearing back.
         if (databaseSeen) api.deleteSession(id).catch(() => {});
         return;
@@ -779,6 +1012,7 @@ export function createTrackerStore({
       }
 
       const removeFrom = <T extends StudySession>(sessions: T[]) => sessions.filter((session) => session.id !== id);
+      const deleted = selectHistory(state).find((session) => session.id === id);
       changeSessions(
         ({ local: storedLocal, remote }) => {
           const counted = remote
@@ -800,8 +1034,14 @@ export function createTrackerStore({
             },
           };
         },
-        state.older ? { older: { ...state.older, sessions: removeFrom(state.older.sessions) } } : undefined,
+        {
+          ...(state.older ? { older: { ...state.older, sessions: removeFrom(state.older.sessions) } } : {}),
+          ...(deleted ? withoutEntry(deleted) : {}),
+        },
       );
+      // A session that was looked up for one day (`loadRange`) is not among the
+      // loaded ones: what it added to the totals is only known to the server.
+      if (!deleted) await sync();
     },
 
     async loadOlder() {
@@ -825,6 +1065,24 @@ export function createTrackerStore({
       }
     },
 
+    async loadRange(from, to) {
+      const range = { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
+      const sessions: StudySession[] = [];
+      let cursor: string | undefined;
+
+      // One page is nearly always enough. The limit only guards against a server that never says "that's all".
+      for (let pages = 0; pages < 50; pages += 1) {
+        const page = await api.sessions({ limit: RANGE_PAGE_SIZE, ...range, ...(cursor ? { cursor } : {}) });
+        if (!isRecord(page) || !Array.isArray(page.sessions)) {
+          throw new ApiError(200, "bad_response", "The server sent an unreadable response.");
+        }
+        sessions.push(...sanitizeSessions(page.sessions).map(toStudySession));
+        if (typeof page.nextCursor !== "string") break;
+        cursor = page.nextCursor;
+      }
+      return sessions;
+    },
+
     reload(storageKey) {
       // A null key means the whole storage was cleared.
       if (storageKey === null || storageKey === STORAGE_KEYS.settings) set({ settings: loadSettings() });
@@ -838,6 +1096,7 @@ export function createTrackerStore({
         const data = loadSessions();
         set({ ...data, ...(samePage(state.remote, data.remote) ? {} : { older: null }) });
       }
+      if (storageKey === null || storageKey === STORAGE_KEYS.activity) set({ activity: loadActivity() });
     },
 
     dispose() {

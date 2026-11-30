@@ -7,8 +7,10 @@
  * background, throttled, or closed and reopened.
  */
 
+import { normalizeBreaks } from "../breaks";
 import {
   DEFAULT_SESSION_NAME,
+  MAX_SESSION_BREAKS,
   SESSION_NAME_MAX_LENGTH,
   type StudySession,
   type TimerMode,
@@ -53,6 +55,14 @@ export interface ActiveTimer {
   /** Focus time from phases that have already finished. */
   focusMs: number;
   pomodorosCompleted: number;
+  /**
+   * The pauses and breaks that are over, as `[from, to]` instants. Missing on a
+   * timer that was started by an earlier version of the app, which did not
+   * record them.
+   */
+  breaks?: [from: number, to: number][];
+  /** When study time stopped being counted; `null` while it is being counted. */
+  restingSince?: number | null;
 }
 
 const MINUTE_MS = 60_000;
@@ -87,11 +97,18 @@ export function startTimer(options: {
     lastActiveAt: now,
     focusMs: 0,
     pomodorosCompleted: 0,
+    breaks: [],
+    restingSince: null,
   };
 }
 
 export function isRunning(timer: ActiveTimer): boolean {
   return timer.runningSince !== null;
+}
+
+/** Whether study time is being counted right now: running, and not on a break. */
+export function isFocusing(timer: ActiveTimer): boolean {
+  return timer.phase === "focus" && timer.runningSince !== null;
 }
 
 export function isBreak(timer: ActiveTimer): boolean {
@@ -132,19 +149,54 @@ function countedUntil(timer: ActiveTimer, now: number): number {
   return timer.runningSince + (phaseElapsedMs(timer, now) - timer.phaseElapsedMs);
 }
 
+/**
+ * Keeps the record of pauses and breaks up to date when the timer changes from
+ * `before` to `after`: the moment studying stops is noted, and when it starts
+ * again the time in between is added as a break.
+ */
+function recordBreaks(before: ActiveTimer, after: ActiveTimer, now: number): ActiveTimer {
+  if (!before.breaks) return after;
+
+  const was = isFocusing(before);
+  const is = isFocusing(after);
+  if (was && !is) return { ...after, restingSince: countedUntil(before, now) };
+  if (!was && is) {
+    const from = before.restingSince;
+    const to = after.runningSince as number;
+    // A clock that was moved backwards in the meantime leaves nothing sensible to record.
+    const rested = typeof from === "number" && to > from;
+    const breaks: [number, number][] = rested ? [...before.breaks, [from, to]] : before.breaks;
+    return { ...after, breaks: breaks.length > MAX_SESSION_BREAKS ? withoutShortest(breaks) : breaks, restingSince: null };
+  }
+  return after;
+}
+
+/** Makes room in a record that is full by forgetting the shortest pause. */
+function withoutShortest(breaks: [number, number][]): [number, number][] {
+  let shortest = 0;
+  breaks.forEach(([from, to], index) => {
+    if (to - from < breaks[shortest][1] - breaks[shortest][0]) shortest = index;
+  });
+  return breaks.filter((_, index) => index !== shortest);
+}
+
 export function pauseTimer(timer: ActiveTimer, now: number): ActiveTimer {
   if (timer.runningSince === null) return timer;
-  return {
-    ...timer,
-    phaseElapsedMs: phaseElapsedMs(timer, now),
-    lastActiveAt: countedUntil(timer, now),
-    runningSince: null,
-  };
+  return recordBreaks(
+    timer,
+    {
+      ...timer,
+      phaseElapsedMs: phaseElapsedMs(timer, now),
+      lastActiveAt: countedUntil(timer, now),
+      runningSince: null,
+    },
+    now,
+  );
 }
 
 export function resumeTimer(timer: ActiveTimer, now: number): ActiveTimer {
   if (timer.runningSince !== null) return timer;
-  return { ...timer, runningSince: now };
+  return recordBreaks(timer, { ...timer, runningSince: now }, now);
 }
 
 export function renameTimer(timer: ActiveTimer, name: string): ActiveTimer {
@@ -183,22 +235,26 @@ export function completePhase(timer: ActiveTimer, settings: PomodoroSettings, no
     const pomodorosCompleted = timer.pomodorosCompleted + 1;
     const rounds = Math.max(1, settings.roundsBeforeLongBreak);
     const next: Phase = pomodorosCompleted % rounds === 0 ? "longBreak" : "shortBreak";
-    return enterPhase(
-      { ...timer, focusMs: timer.focusMs + phaseElapsedMs(timer, now), pomodorosCompleted },
-      next,
-      settings,
+    return recordBreaks(
+      timer,
+      enterPhase(
+        { ...timer, focusMs: timer.focusMs + phaseElapsedMs(timer, now), pomodorosCompleted },
+        next,
+        settings,
+        now,
+        true,
+      ),
       now,
-      true,
     );
   }
 
-  return enterPhase(timer, "focus", settings, now, settings.autoStartFocus);
+  return recordBreaks(timer, enterPhase(timer, "focus", settings, now, settings.autoStartFocus), now);
 }
 
 /** Ends a break early and starts the next focus round immediately. */
 export function skipBreak(timer: ActiveTimer, settings: PomodoroSettings, now: number): ActiveTimer {
   if (timer.phase === "focus") return timer;
-  return enterPhase(timer, "focus", settings, now, true);
+  return recordBreaks(timer, enterPhase(timer, "focus", settings, now, true), now);
 }
 
 /**
@@ -234,9 +290,24 @@ export function finishTimer(timer: ActiveTimer, now: number): StudySession | nul
   const durationSeconds = Math.floor(studiedMs / 1000);
   if (durationSeconds < 1) return null;
 
+  // A session ends when studying stops: a pause or a break at its very end is
+  // not part of it. (A timer from before breaks were recorded ends where time
+  // was last counted, as it always did.)
+  const studiedUntil =
+    timer.breaks && !isFocusing(timer) && typeof timer.restingSince === "number"
+      ? timer.restingSince
+      : countedUntil(timer, now);
   // The session can never be shorter than the time studied in it, even if the
   // device clock was moved backwards while it was running.
-  const endedAt = Math.max(countedUntil(timer, now), timer.startedAt + studiedMs);
+  const endedAt = Math.max(studiedUntil, timer.startedAt + studiedMs);
+
+  const sinceStart = (instant: number) => (instant - timer.startedAt) / 1000;
+  const breaks =
+    timer.breaks &&
+    normalizeBreaks(
+      timer.breaks.map(([from, to]) => [sinceStart(from), sinceStart(to)]),
+      sinceStart(endedAt),
+    );
 
   return {
     id: timer.id,
@@ -246,5 +317,6 @@ export function finishTimer(timer: ActiveTimer, now: number): StudySession | nul
     endedAt: new Date(endedAt).toISOString(),
     durationSeconds,
     pomodorosCompleted: timer.pomodorosCompleted,
+    ...(breaks ? { breaks } : {}),
   };
 }

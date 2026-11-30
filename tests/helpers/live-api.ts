@@ -100,6 +100,7 @@ export async function startLiveApi(): Promise<LiveApi> {
       health: wrap("health"),
       stats: wrap("stats"),
       sessions: wrap("sessions"),
+      activity: wrap("activity"),
       saveSessions: wrap("saveSessions"),
       deleteSession: wrap("deleteSession"),
       playlist: wrap("playlist"),

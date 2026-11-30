@@ -188,6 +188,11 @@ describe.each(TEST_BACKENDS)("API on $name", ({ create }) => {
       ["an end far in the future", { endedAt: new Date(Date.now() + 3 * 86_400_000).toISOString() }, "endedAt"],
       ["a start before the year 2000", { startedAt: "1999-12-31T23:00:00Z" }, "startedAt"],
       ["a start in the year 0", { startedAt: "0000-01-01T00:00:00Z" }, "startedAt"],
+      ["breaks that are not a list", { breaks: "10-20" }, "breaks"],
+      ["a break that is not a pair of numbers", { breaks: [[10, 20], [30]] }, "breaks.1"],
+      ["a break with a third number", { breaks: [[10, 20, 30]] }, "breaks.0"],
+      ["a break given as text", { breaks: [["10", "20"]] }, "breaks.0.0"],
+      ["more breaks than a session can have", { breaks: Array.from({ length: 501 }, (_, n) => [n, n + 1]) }, "breaks"],
     ])("rejects %s without storing it", async (_label, overrides, path) => {
       const session = { ...makeSession(), ...overrides };
       const res = await post([session]);
@@ -198,6 +203,48 @@ describe.each(TEST_BACKENDS)("API on $name", ({ create }) => {
       expect(res.body.rejected[0].index).toBe(0);
       expect(res.body.rejected[0].issues.map((issue: { path: string }) => issue.path)).toContain(path);
       expect(await list()).toHaveLength(0);
+    });
+
+    it("stores the breaks of a session, and tells a session without breaks from one without a record", async () => {
+      const withBreaks = makeSession({ minutesAgo: 90, minutes: 60, durationSeconds: 45 * 60, breaks: [[600, 900], [1800, 2400]] });
+      const withoutBreaks = makeSession({ minutesAgo: 200, breaks: [] });
+      const notRecorded = makeSession({ minutesAgo: 300 });
+
+      const saved = await post([withBreaks, withoutBreaks, notRecorded]);
+      expect(saved.body).toEqual({ saved: 3, duplicates: 0, rejected: [] });
+
+      const sessions = await list();
+      expect(sessions).toEqual([withBreaks, withoutBreaks, notRecorded]);
+      expect(sessions[1].breaks).toEqual([]);
+      expect(sessions[2]).not.toHaveProperty("breaks");
+    });
+
+    it("tidies breaks up instead of refusing the session", async () => {
+      const session = makeSession({ minutes: 60, durationSeconds: 30 * 60 });
+      const untidy = [
+        [1800, 2400],
+        [600, 900.4],
+        [850, 1000],
+        [-20, 5],
+        [3500, 99_999],
+        [50, 50],
+      ];
+
+      const saved = await post([{ ...session, breaks: untidy }]);
+      expect(saved.body).toEqual({ saved: 1, duplicates: 0, rejected: [] });
+      expect((await list())[0].breaks).toEqual([
+        [0, 5],
+        [600, 1000],
+        [1800, 2400],
+        [3500, 3600],
+      ]);
+    });
+
+    it("accepts as many breaks as a session can have", async () => {
+      const breaks = Array.from({ length: 500 }, (_, n) => [n * 10, n * 10 + 5]);
+      const session = makeSession({ minutesAgo: 120, minutes: 100, durationSeconds: 50 * 60 });
+      expect((await post([{ ...session, breaks }])).body.saved).toBe(1);
+      expect((await list())[0].breaks).toEqual(breaks);
     });
 
     it("accepts the longest allowed name and a session that is still in the allowed future", async () => {
@@ -238,9 +285,30 @@ describe.each(TEST_BACKENDS)("API on $name", ({ create }) => {
 
       const huge = await request(app())
         .post("/api/sessions")
-        .send({ sessions: [makeSession()], padding: "x".repeat(300_000) });
+        .send({ sessions: [makeSession()], padding: "x".repeat(2_200_000) });
       expect(huge.status).toBe(413);
       expect(huge.body.error.code).toBe("payload_too_large");
+    });
+
+    it("has room for the largest request there can be: 200 sessions with 500 breaks each", async () => {
+      // Six days each, so that the breaks are written with six digits.
+      const minutes = 6 * 24 * 60;
+      const breaks = Array.from({ length: 500 }, (_, n): [number, number] => [100_000 + n * 800, 100_400 + n * 800]);
+      const sessions = Array.from({ length: 200 }, (_, n) =>
+        makeSession({
+          name: `Marathon ${n} ${"é".repeat(60)}`,
+          minutesAgo: minutes + 10 + n,
+          minutes,
+          durationSeconds: minutes * 60 - 500 * 400,
+          breaks,
+        }),
+      );
+      expect(JSON.stringify({ sessions }).length).toBeGreaterThan(1_600_000);
+
+      const res = await post(sessions);
+      expect(res.status).toBe(201);
+      expect(res.body).toEqual({ saved: 200, duplicates: 0, rejected: [] });
+      expect((await list())[0]).toEqual(sessions[0]);
     });
   });
 
@@ -285,12 +353,114 @@ describe.each(TEST_BACKENDS)("API on $name", ({ create }) => {
       expect(res.body.nextCursor).toBeNull();
     });
 
+    it("limits the sessions to those that started within a range", async () => {
+      const day = Date.parse("2026-03-10T00:00:00.000+05:30");
+      const startingAt = (offsetMs: number, name: string) =>
+        makeSession({
+          name,
+          startedAt: new Date(day + offsetMs).toISOString(),
+          endedAt: new Date(day + offsetMs + 600_000).toISOString(),
+          durationSeconds: 600,
+        });
+      const HOUR = 3_600_000;
+      const sessions = [
+        startingAt(-1, "the evening before"),
+        startingAt(0, "at midnight"),
+        startingAt(9 * HOUR, "morning"),
+        startingAt(24 * HOUR - 1, "last moment, ends the next day"),
+        startingAt(24 * HOUR, "next midnight"),
+      ];
+      await post(sessions);
+
+      const range = { from: "2026-03-10T00:00:00+05:30", to: "2026-03-11T00:00:00+05:30" };
+      const names = (res: request.Response) => res.body.sessions.map((session: StudySession) => session.name);
+
+      const within = await request(app()).get("/api/sessions").query(range);
+      expect(within.status).toBe(200);
+      expect(names(within)).toEqual(["last moment, ends the next day", "morning", "at midnight"]);
+      expect(within.body.nextCursor).toBeNull();
+
+      // Either end may be left open.
+      expect(names(await request(app()).get("/api/sessions").query({ from: range.to }))).toEqual(["next midnight"]);
+      expect(names(await request(app()).get("/api/sessions").query({ to: range.from }))).toEqual(["the evening before"]);
+      expect(names(await request(app()).get("/api/sessions").query({ from: range.to, to: range.from }))).toEqual([]);
+
+      // Paging stays inside the range.
+      const first = await request(app()).get("/api/sessions").query({ ...range, limit: 2 });
+      expect(names(first)).toEqual(["last moment, ends the next day", "morning"]);
+      const second = await request(app()).get("/api/sessions").query({ ...range, limit: 2, cursor: first.body.nextCursor });
+      expect(names(second)).toEqual(["at midnight"]);
+      expect(second.body.nextCursor).toBeNull();
+    });
+
+    it("rejects a range that is not made of instants", async () => {
+      for (const query of [{ from: "yesterday" }, { to: "2026-03-10" }, { from: "2026-03-10T00:00:00" }, { to: "" }]) {
+        const res = await request(app()).get("/api/sessions").query(query);
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe("invalid_request");
+      }
+    });
+
     it("rejects bad paging parameters", async () => {
       for (const query of [{ limit: 0 }, { limit: 101 }, { limit: "many" }, { limit: 2.5 }, { cursor: "garbage" }]) {
         const res = await request(app()).get("/api/sessions").query(query);
         expect(res.status).toBe(400);
         expect(res.body.error.code).toBe("invalid_request");
       }
+    });
+  });
+
+  describe("GET /api/activity", () => {
+    it("is empty for an empty database", async () => {
+      const res = await request(app()).get("/api/activity");
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ names: [], entries: [], truncated: false });
+      expect(res.headers["cache-control"]).toBe("no-store");
+    });
+
+    it("lists every session's start, length and name, newest first", async () => {
+      const sessions = [
+        makeSession({ name: "LOCK IN", minutesAgo: 30, minutes: 20 }),
+        makeSession({ name: "Maths", minutesAgo: 300, minutes: 45 }),
+        makeSession({ name: "LOCK IN", minutesAgo: 3000, minutes: 5, durationSeconds: 299 }),
+        makeSession({ name: "lock in", minutesAgo: 60_000, minutes: 90 }),
+        // To the millisecond, and long before the others.
+        makeSession({
+          name: "Maths",
+          startedAt: "2024-02-29T18:30:00.007+05:30",
+          endedAt: "2024-02-29T19:30:00.007+05:30",
+          durationSeconds: 3600,
+        }),
+      ];
+      // Saved in a different order than they started in.
+      await post([sessions[3], sessions[0], sessions[4], sessions[2], sessions[1]]);
+
+      const res = await request(app()).get("/api/activity");
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        names: ["LOCK IN", "Maths", "lock in"],
+        entries: [
+          [Date.parse(sessions[0].startedAt), 1200, 0],
+          [Date.parse(sessions[1].startedAt), 2700, 1],
+          [Date.parse(sessions[2].startedAt), 299, 0],
+          [Date.parse(sessions[3].startedAt), 5400, 2],
+          [Date.parse("2024-02-29T13:00:00.007Z"), 3600, 1],
+        ],
+        truncated: false,
+      });
+      expect(res.body.entries.every(([startedAt]: [number]) => Number.isInteger(startedAt))).toBe(true);
+    });
+
+    it("agrees with the totals and follows deletions", async () => {
+      const sessions = Array.from({ length: 12 }, (_, n) => makeSession({ minutesAgo: 100 + n * 50, minutes: 10 + n }));
+      await post(sessions);
+      await request(app()).delete(`/api/sessions/${sessions[3].id}`);
+
+      const [activity, stats] = await Promise.all([request(app()).get("/api/activity"), request(app()).get("/api/stats")]);
+      const entries: [number, number, number][] = activity.body.entries;
+      expect(entries).toHaveLength(stats.body.sessionCount);
+      expect(entries.reduce((sum, [, seconds]) => sum + seconds, 0)).toBe(stats.body.totalSeconds);
+      expect(entries.some(([startedAt]) => startedAt === Date.parse(sessions[3].startedAt))).toBe(false);
     });
   });
 
@@ -389,6 +559,45 @@ describe.each(TEST_BACKENDS)("API on $name", ({ create }) => {
       await expect(insert(`${id()}, 'x', 'stopwatch', now(), now(), 5`)).resolves.toBeDefined();
     });
 
+    it("upgrades a table from before breaks were recorded, keeping its sessions", async () => {
+      const old = makeSession({ name: "From the first version", minutesAgo: 500 });
+      try {
+        // The table exactly as the first version of the app created it.
+        await db.query("DROP TABLE study_sessions");
+        await db.query(`
+          CREATE TABLE study_sessions (
+            id                  uuid        PRIMARY KEY,
+            name                text        NOT NULL CHECK (name <> ''),
+            mode                text        NOT NULL CHECK (mode IN ('stopwatch', 'pomodoro')),
+            started_at          timestamptz NOT NULL,
+            ended_at            timestamptz NOT NULL,
+            duration_seconds    integer     NOT NULL CHECK (duration_seconds >= 0),
+            pomodoros_completed integer     NOT NULL DEFAULT 0 CHECK (pomodoros_completed >= 0),
+            created_at          timestamptz NOT NULL DEFAULT now(),
+            CHECK (ended_at >= started_at)
+          );
+          CREATE INDEX study_sessions_started_at_idx ON study_sessions (started_at DESC, id DESC);
+        `);
+        await db.query(
+          `INSERT INTO study_sessions (id, name, mode, started_at, ended_at, duration_seconds)
+           VALUES ($1::text::uuid, $2::text, 'stopwatch', $3::text::timestamptz, $4::text::timestamptz, $5::int)`,
+          [old.id, old.name, old.startedAt, old.endedAt, old.durationSeconds],
+        );
+
+        // What every start of the server does.
+        await ensureSchema(db);
+        await ensureSchema(db);
+
+        const added = makeSession({ name: "After the upgrade", minutesAgo: 60, breaks: [[60, 120]] });
+        expect((await post([added])).body).toEqual({ saved: 1, duplicates: 0, rejected: [] });
+        expect(await list()).toEqual([added, old]);
+        expect((await request(app()).get("/api/activity")).body.names).toEqual(["After the upgrade", "From the first version"]);
+      } finally {
+        await db.query("DROP TABLE IF EXISTS study_sessions");
+        await ensureSchema(db);
+      }
+    });
+
     it("is created again when the table disappears while the server is running", async () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -438,6 +647,7 @@ describe("API without a database", () => {
   it.each([
     ["get", "/api/sessions"],
     ["get", "/api/stats"],
+    ["get", "/api/activity"],
     ["delete", `/api/sessions/${randomUUID()}`],
   ] as const)("%s %s answers 503 database_not_configured", async (method, path) => {
     const res = await request(app)[method](path);
@@ -490,6 +700,7 @@ describe("API when the database misbehaves", () => {
   it("answers 503 when a query fails mid-flight and 500 when the query itself is broken", async () => {
     const failing = (error: Error): SessionStore => ({
       list: () => Promise.reject(error),
+      activity: () => Promise.reject(error),
       saveMany: () => Promise.reject(error),
       remove: () => Promise.reject(error),
       stats: () => Promise.reject(error),

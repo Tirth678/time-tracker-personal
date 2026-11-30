@@ -104,6 +104,7 @@ describe("finishTimer", () => {
       endedAt: "2026-11-15T09:25:00.999Z",
       durationSeconds: 20 * 60,
       pomodorosCompleted: 0,
+      breaks: [[10 * 60, 15 * 60]],
     });
   });
 
@@ -146,6 +147,24 @@ describe("finishTimer", () => {
       },
     ],
     ["a session with an emoji name at the length limit", () => finishTimer(stopwatch("😀".repeat(100)), T0 + MIN)],
+    [
+      "a session with pauses",
+      () => {
+        let timer = stopwatch();
+        for (let minute = 1; minute <= 40; minute += 2) {
+          timer = resumeTimer(pauseTimer(timer, T0 + minute * MIN + 250), T0 + (minute + 1) * MIN + 750);
+        }
+        return finishTimer(timer, T0 + 45 * MIN);
+      },
+    ],
+    [
+      "a pomodoro session of several rounds",
+      () => {
+        let [timer, t] = finishPhase(pomodoro(), T0);
+        for (let phase = 0; phase < 5; phase += 1) [timer, t] = finishPhase(timer, t + 7 * SEC);
+        return finishTimer(timer, t + 3 * MIN);
+      },
+    ],
   ])("always passes the API's validation: %s", (_label, make) => {
     const session = make();
     expect(session).not.toBeNull();
@@ -249,11 +268,13 @@ describe("pomodoro", () => {
     expect(phaseRemainingMs(onBreak, wake)).toBe(5 * MIN);
     expect(onBreak.pomodorosCompleted).toBe(1);
 
-    // Only the 25 minutes count, however long the device was asleep.
+    // Only the 25 minutes count, however long the device was asleep, and the
+    // session ends where the studying did: when the round ran out.
     const session = finishTimer(onBreak, wake + 2 * MIN)!;
     expect(session.durationSeconds).toBe(25 * 60);
     expect(session.pomodorosCompleted).toBe(1);
-    expect(session.endedAt).toBe(new Date(wake + 2 * MIN).toISOString());
+    expect(session.endedAt).toBe(new Date(T0 + 25 * MIN).toISOString());
+    expect(session.breaks).toEqual([]);
   });
 
   it("pauses and resumes within a focus round", () => {
@@ -301,5 +322,157 @@ describe("pomodoro", () => {
     const [onBreak] = finishPhase(pomodoro(single), T0, single);
     expect(onBreak.phase).toBe("longBreak");
     expect(roundProgress(onBreak, single)).toEqual({ done: 1, current: null, of: 1 });
+  });
+});
+
+describe("the record of breaks", () => {
+  /** A timer as an earlier version of the app stored it: without a record of breaks. */
+  function fromBefore(timer: ActiveTimer): ActiveTimer {
+    const rest = { ...timer };
+    delete rest.breaks;
+    delete rest.restingSince;
+    return rest;
+  }
+
+  it("notes every pause of a stopwatch, in seconds after the start", () => {
+    let timer = stopwatch();
+    timer = pauseTimer(timer, T0 + 10 * MIN);
+    timer = resumeTimer(timer, T0 + 15 * MIN);
+    timer = pauseTimer(timer, T0 + 40 * MIN);
+    timer = resumeTimer(timer, T0 + 41 * MIN + 30 * SEC);
+
+    const session = finishTimer(timer, T0 + 60 * MIN)!;
+    expect(session.breaks).toEqual([
+      [10 * 60, 15 * 60],
+      [40 * 60, 41 * 60 + 30],
+    ]);
+    expect(session.durationSeconds).toBe(60 * 60 - 5 * 60 - 90);
+  });
+
+  it("records no breaks for a session without any", () => {
+    expect(finishTimer(stopwatch(), T0 + 20 * MIN)!.breaks).toEqual([]);
+  });
+
+  it("does not count a pause at the very end: the session ends where the studying did", () => {
+    let timer = stopwatch();
+    timer = resumeTimer(pauseTimer(timer, T0 + 10 * MIN), T0 + 12 * MIN);
+    timer = pauseTimer(timer, T0 + 30 * MIN);
+
+    const session = finishTimer(timer, T0 + 2 * 3600 * SEC)!;
+    expect(session.endedAt).toBe(new Date(T0 + 30 * MIN).toISOString());
+    expect(session.breaks).toEqual([[10 * 60, 12 * 60]]);
+  });
+
+  it("ignores a pause that was over within the same second", () => {
+    let timer = stopwatch();
+    timer = resumeTimer(pauseTimer(timer, T0 + 5 * MIN + 100), T0 + 5 * MIN + 400);
+    expect(finishTimer(timer, T0 + 10 * MIN)!.breaks).toEqual([]);
+  });
+
+  it("notes a Pomodoro break from the end of one round to the start of the next", () => {
+    // The break itself lasts 5 minutes; the next round is started 3 minutes after it is over.
+    let [timer, t] = finishPhase(pomodoro(), T0);
+    [timer, t] = finishPhase(timer, t);
+    expect(timer.phase).toBe("focus");
+    expect(isRunning(timer)).toBe(false);
+
+    timer = resumeTimer(timer, t + 3 * MIN);
+    const session = finishTimer(timer, t + 10 * MIN)!;
+    expect(session.breaks).toEqual([[25 * 60, 33 * 60]]);
+    expect(session.durationSeconds).toBe(32 * 60);
+    expect(session.endedAt).toBe(new Date(T0 + 40 * MIN).toISOString());
+  });
+
+  it("notes exactly the break when the next round starts by itself", () => {
+    const auto = { ...settings, autoStartFocus: true };
+    let [timer, t] = finishPhase(pomodoro(auto), T0, auto);
+    [timer, t] = finishPhase(timer, t, auto);
+    expect(isRunning(timer)).toBe(true);
+
+    expect(finishTimer(timer, t + 5 * MIN)!.breaks).toEqual([[25 * 60, 30 * 60]]);
+  });
+
+  it("ends a skipped break when it is skipped, paused or not", () => {
+    const [onBreak, t] = finishPhase(pomodoro(), T0);
+    const skipped = skipBreak(onBreak, settings, t + MIN);
+    expect(finishTimer(skipped, t + 6 * MIN)!.breaks).toEqual([[25 * 60, 26 * 60]]);
+
+    const paused = pauseTimer(onBreak, t + MIN);
+    const resumed = skipBreak(paused, settings, t + 20 * MIN);
+    expect(finishTimer(resumed, t + 25 * MIN)!.breaks).toEqual([[25 * 60, 45 * 60]]);
+  });
+
+  it("leaves a break that the session ends in out of the session", () => {
+    let [timer, t] = finishPhase(pomodoro(), T0);
+    [timer, t] = finishPhase(timer, t);
+    timer = resumeTimer(timer, t);
+    [timer, t] = finishPhase(timer, t);
+    expect(timer.phase).toBe("shortBreak");
+
+    const session = finishTimer(timer, t + 2 * MIN)!;
+    expect(session.breaks).toEqual([[25 * 60, 30 * 60]]);
+    expect(session.endedAt).toBe(new Date(T0 + 55 * MIN).toISOString());
+    expect(session.durationSeconds).toBe(50 * 60);
+  });
+
+  it("starts the break where the round ran out, even when that is only noticed later", () => {
+    const wake = T0 + 3 * 3600 * SEC;
+    const onBreak = completePhase(pomodoro(), settings, wake);
+    const focusing = skipBreak(onBreak, settings, wake + MIN);
+
+    expect(finishTimer(focusing, wake + 11 * MIN)!.breaks).toEqual([[25 * 60, 3 * 3600 + 60]]);
+  });
+
+  it("counts the pauses within a round and the break after it separately", () => {
+    const paused = resumeTimer(pauseTimer(pomodoro(), T0 + 10 * MIN), T0 + 14 * MIN);
+    const [resting, t] = finishPhase(paused, T0 + 14 * MIN);
+    expect(t).toBe(T0 + 29 * MIN);
+    const timer = skipBreak(resting, settings, t + 5 * MIN);
+
+    expect(finishTimer(timer, t + 6 * MIN)!.breaks).toEqual([
+      [10 * 60, 14 * 60],
+      [29 * 60, 34 * 60],
+    ]);
+  });
+
+  it("records nothing when the clock was moved back during a pause", () => {
+    let timer = pauseTimer(stopwatch(), T0 + 30 * MIN);
+    timer = resumeTimer(timer, T0 - 30 * MIN);
+    expect(timer.breaks).toEqual([]);
+    expect(finishTimer(timer, T0 - 20 * MIN)!.breaks).toEqual([]);
+  });
+
+  it("keeps the longest pauses when there are more than a session may carry", () => {
+    let timer = stopwatch();
+    let now = T0;
+    // 600 pauses: number n lasts n + 1 seconds.
+    for (let n = 0; n < 600; n += 1) {
+      now += MIN;
+      timer = pauseTimer(timer, now);
+      now += (n + 1) * SEC;
+      timer = resumeTimer(timer, now);
+    }
+    expect(timer.breaks).toHaveLength(500);
+
+    const session = finishTimer(timer, now + MIN)!;
+    expect(session.breaks).toHaveLength(500);
+    expect(Math.min(...session.breaks!.map(([from, to]) => to - from))).toBe(101);
+    expect(sessionSchema.safeParse(session).data).toEqual(session);
+  });
+
+  it("leaves a session that was started by an earlier version of the app without a record", () => {
+    let timer = fromBefore(stopwatch());
+    timer = resumeTimer(pauseTimer(timer, T0 + 10 * MIN), T0 + 15 * MIN);
+    expect(timer.breaks).toBeUndefined();
+
+    const session = finishTimer(timer, T0 + 25 * MIN)!;
+    expect(session).not.toHaveProperty("breaks");
+    expect(session.durationSeconds).toBe(20 * 60);
+
+    // Such a Pomodoro session still ends where time was last counted.
+    const [onBreak, t] = finishPhase(fromBefore(pomodoro()), T0);
+    const old = finishTimer(onBreak, t + 2 * MIN)!;
+    expect(old).not.toHaveProperty("breaks");
+    expect(old.endedAt).toBe(new Date(t + 2 * MIN).toISOString());
   });
 });

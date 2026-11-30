@@ -92,3 +92,67 @@ export function dayLabel(dayStart: number, now: number): string {
 export function timeOfDay(ms: number): string {
   return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(ms));
 }
+
+/** `9:00 AM – 10:30 AM`. */
+export function timeRange(from: number, to: number): string {
+  return `${timeOfDay(from)} – ${timeOfDay(to)}`;
+}
+
+/**
+ * A duration where the seconds would be noise: `45s`, `5m`, `1h 05m`, `3h`.
+ * From a minute on it is rounded to whole minutes.
+ */
+export function roughDuration(totalSeconds: number): string {
+  const total = Math.max(0, Math.round(totalSeconds));
+  if (total < 60) return `${total}s`;
+
+  const minutes = Math.round(total / 60);
+  const hours = Math.floor(minutes / 60);
+  if (hours === 0) return `${minutes}m`;
+  return minutes % 60 === 0 ? `${hours.toLocaleString("en-US")}h` : `${hours.toLocaleString("en-US")}h ${pad(minutes % 60)}m`;
+}
+
+/** `Sunday, 15 November 2026`. */
+export function fullDate(ms: number): string {
+  return new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(
+    new Date(ms),
+  );
+}
+
+/** `15 Nov`, with the year when it is not the current one. */
+export function shortDate(ms: number, now: number): string {
+  const date = new Date(ms);
+  return new Intl.DateTimeFormat(undefined, {
+    day: "numeric",
+    month: "short",
+    ...(date.getFullYear() === new Date(now).getFullYear() ? {} : { year: "numeric" }),
+  }).format(date);
+}
+
+/** `Nov`, or `November 2026` in full. */
+export function monthName(ms: number, form: "short" | "full" = "short"): string {
+  return new Intl.DateTimeFormat(undefined, form === "short" ? { month: "short" } : { month: "long", year: "numeric" }).format(
+    new Date(ms),
+  );
+}
+
+/** `9 AM`, or `09` where the day has 24 hours. */
+export function hourOfDay(ms: number): string {
+  return new Intl.DateTimeFormat(undefined, { hour: "numeric" }).format(new Date(ms));
+}
+
+/** The date as `<input type="date">` writes it: `2026-11-15`, in local time. */
+export function toDateInput(ms: number): string {
+  const date = new Date(ms);
+  return `${String(date.getFullYear()).padStart(4, "0")}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/** The start of the day that an `<input type="date">` holds, or `null` when it holds none. */
+export function fromDateInput(value: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const [year, month, day] = match.slice(1).map(Number);
+  const date = new Date(year, month - 1, day);
+  // `new Date` rolls impossible dates over (31 February becomes 3 March): those are not what was typed.
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day ? date.getTime() : null;
+}

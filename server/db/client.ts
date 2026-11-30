@@ -2,7 +2,7 @@ import { attachDatabasePool } from "@vercel/functions";
 import { Pool } from "pg";
 
 import { errorCode } from "../errors";
-import { ensureSchema, withSchemaRepair } from "./schema";
+import { ensureSchema, SCHEMA_SQL, withSchemaRepair } from "./schema";
 
 export type Row = Record<string, unknown>;
 
@@ -119,6 +119,8 @@ async function connect(url: string): Promise<{ pool: Pool; db: Db }> {
 
 interface DbState {
   url: string;
+  /** The schema script that was applied when this connection was opened. */
+  schema: string;
   connection: Promise<{ pool: Pool; db: Db }>;
 }
 
@@ -135,11 +137,12 @@ export async function getDb(): Promise<Db | null> {
   if (!url) return null;
 
   let state = globalState.__timeTrackerDb;
-  if (state?.url !== url) {
-    // The connection string changed (e.g. .env.local was edited): start over.
+  if (state?.url !== url || state.schema !== SCHEMA_SQL) {
+    // The connection string changed (e.g. .env.local was edited), or a hot
+    // reload brought a newer schema than the one that was applied: start over.
     state?.connection.then(({ pool }) => pool.end()).catch(() => {});
 
-    const created: DbState = { url, connection: connect(url) };
+    const created: DbState = { url, schema: SCHEMA_SQL, connection: connect(url) };
     created.connection.catch(() => {
       // Don't cache a failure: the next request should try to connect again.
       if (globalState.__timeTrackerDb === created) globalState.__timeTrackerDb = undefined;
