@@ -35,6 +35,12 @@ export const SCHEMA_SQL = `
   -- The pauses and breaks inside a session: [[from, to], …] in seconds after
   -- started_at. NULL for sessions stored before they were recorded.
   ALTER TABLE study_sessions ADD COLUMN IF NOT EXISTS breaks jsonb;
+
+  CREATE TABLE IF NOT EXISTS music_playlist (
+    id          integer PRIMARY KEY CHECK (id = 1),
+    playlist_id text    NOT NULL CHECK (playlist_id <> ''),
+    updated_at  timestamptz NOT NULL DEFAULT now()
+  );
 `;
 
 /**

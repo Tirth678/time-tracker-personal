@@ -22,7 +22,7 @@ import { playChime, prepareChime } from "@/lib/client/chime";
 import { clock } from "@/lib/client/clock";
 import { browserStorage } from "@/lib/client/storage";
 import { createTrackerStore, selectUnsyncedCount } from "@/lib/client/tracker-store";
-import { sourceKey } from "@/lib/client/youtube";
+import { sourceKey } from "@/lib/youtube";
 import { clampName, isRunning, phaseElapsedMs, phaseRemainingMs } from "@/lib/timer/engine";
 import { formatClock, formatDuration, timeOfDay } from "@/lib/timer/format";
 import { TIMER_MODES } from "@/lib/types";
@@ -224,9 +224,12 @@ function Shell() {
   const player = useTracker((state) => state.settings.player);
 
   const [panel, setPanel] = useState<"progress" | "history" | "settings" | null>(null);
-  // The YouTube player that was started, if any. It is only worth keeping for the playlist it was started for.
+  // The YouTube player that was started, if any. It is for one playlist: once another is chosen, here or on
+  // another device, it is over, and does not come back to life when the first one is chosen again.
   const [started, setStarted] = useState<Playback | null>(null);
-  const playback = started !== null && player.source !== null && started.key === sourceKey(player.source) ? started : null;
+  const chosen = player.source === null ? null : sourceKey(player.source);
+  if (started !== null && started.key !== chosen) setStarted(null);
+  const playback = started !== null && started.key === chosen ? started : null;
   // Opened by hand with a mouse: the cursor goes straight to the link field. (On a phone that would bring up the keyboard unasked.)
   const [focusPlayerLink, setFocusPlayerLink] = useState(false);
   const playerToggle = useRef<HTMLButtonElement>(null);
@@ -387,7 +390,7 @@ function Shell() {
               className={`relative ${HEADER_BUTTON}`}
               onClick={() => {
                 setFocusPlayerLink(window.matchMedia("(hover: hover) and (pointer: fine)").matches);
-                store.updateSettings({ player: { ...player, open: !player.open } });
+                store.setPlayerOpen(!player.open);
               }}
             >
               <ListMusic className="size-[18px]" strokeWidth={1.7} aria-hidden="true" />

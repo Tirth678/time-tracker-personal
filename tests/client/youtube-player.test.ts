@@ -1,17 +1,22 @@
 import { describe, expect, it } from "vitest";
 
-import { embedUrl, sourceKey, type YouTubeSource } from "../../lib/client/youtube";
+import { embedUrl, sourceKey, type YouTubeSource } from "../../lib/youtube";
 import {
   applyUpdate,
+  commandMessage,
   decodeMemory,
   encodeMemory,
   formatPosition,
+  isPlaying,
+  keepPress,
   listeningMessage,
   NO_STATUS,
   parsePlayerMessage,
   positionToKeep,
+  shownValue,
   subscribeMessage,
   type PlayerStatus,
+  type Press,
 } from "../../lib/client/youtube-player";
 
 const VIDEO = "jfKfPfyJRdk";
@@ -42,6 +47,7 @@ describe("messages from the player", () => {
       title: "lofi hip hop radio beats to relax/study to",
       count: 3,
       index: 0,
+      muted: false,
     });
   });
 
@@ -49,6 +55,7 @@ describe("messages from the player", () => {
     expect(parsePlayerMessage(posted("infoDelivery", { currentTime: 73.41 }))).toEqual({ seconds: 73.41 });
     expect(parsePlayerMessage(posted("infoDelivery", { playerState: 1 }))).toEqual({ state: "playing" });
     expect(parsePlayerMessage(posted("infoDelivery", { playlistIndex: 4 }))).toEqual({ index: 4 });
+    expect(parsePlayerMessage(posted("infoDelivery", { muted: true, volume: 80 }))).toEqual({ muted: true });
     expect(parsePlayerMessage(posted("onStateChange", 2))).toEqual({ state: "paused" });
     expect(parsePlayerMessage(posted("onStateChange", 0))).toEqual({ state: "ended" });
     expect(parsePlayerMessage(posted("onStateChange", 3))).toEqual({ state: "buffering" });
@@ -80,7 +87,7 @@ describe("messages from the player", () => {
       posted("onReady", null),
       posted("apiInfoDelivery", { something: 1 }),
       posted("infoDelivery", null),
-      posted("infoDelivery", { volume: 40, muted: true }),
+      posted("infoDelivery", { volume: 40, muted: "yes" }),
       posted("onStateChange", 99),
       posted("onStateChange", "1"),
       posted("onError", "150"),
@@ -119,30 +126,74 @@ describe("messages to the player", () => {
       id: "study",
       channel: "widget",
     });
+    for (const command of ["playVideo", "pauseVideo", "nextVideo", "previousVideo", "mute", "unMute"] as const) {
+      expect(JSON.parse(commandMessage("study", command))).toEqual({
+        event: "command",
+        func: command,
+        args: [],
+        id: "study",
+        channel: "widget",
+      });
+    }
   });
 });
 
 describe("the status of the player", () => {
-  const playing: PlayerStatus = { ...NO_STATUS, state: "playing", video: VIDEO, title: "First", seconds: 120, index: 0, count: 3 };
+  const playing: PlayerStatus = {
+    ...NO_STATUS,
+    state: "playing",
+    video: VIDEO,
+    title: "First",
+    seconds: 120,
+    index: 0,
+    count: 3,
+    muted: false,
+  };
 
   it("gathers what the messages report", () => {
     let status = NO_STATUS;
     status = applyUpdate(status, { state: "cued", video: VIDEO, title: "First", count: 3, index: 0, seconds: 0 });
     status = applyUpdate(status, { state: "playing" });
     status = applyUpdate(status, { seconds: 12.5 });
-    expect(status).toEqual({ state: "playing", video: VIDEO, title: "First", seconds: 12.5, index: 0, count: 3, problem: null });
+    status = applyUpdate(status, { muted: true });
+    expect(status).toEqual({
+      state: "playing",
+      video: VIDEO,
+      title: "First",
+      seconds: 12.5,
+      index: 0,
+      count: 3,
+      muted: true,
+      problem: null,
+    });
+  });
+
+  it("knows whether something plays, once the player has said", () => {
+    expect(isPlaying(NO_STATUS)).toBeNull();
+    expect(isPlaying(playing)).toBe(true);
+    expect(isPlaying({ ...playing, state: "buffering" })).toBe(true);
+    for (const state of ["paused", "ended", "cued", "unstarted"] as const) expect(isPlaying({ ...playing, state })).toBe(false);
   });
 
   it("stays the very same object when a message changes nothing", () => {
     expect(applyUpdate(playing, { seconds: 120 })).toBe(playing);
-    expect(applyUpdate(playing, { state: "playing", video: VIDEO, title: "First" })).toBe(playing);
+    expect(applyUpdate(playing, { state: "playing", video: VIDEO, title: "First", muted: false })).toBe(playing);
     expect(applyUpdate(playing, {})).toBe(playing);
     expect(applyUpdate(playing, { seconds: 121 })).not.toBe(playing);
   });
 
   it("starts afresh when the next video begins", () => {
     const next = applyUpdate({ ...playing, problem: "failed" }, { video: OTHER, index: 1 });
-    expect(next).toEqual({ state: "playing", video: OTHER, title: null, seconds: 0, index: 1, count: 3, problem: null });
+    expect(next).toEqual({
+      state: "playing",
+      video: OTHER,
+      title: null,
+      seconds: 0,
+      index: 1,
+      count: 3,
+      muted: false,
+      problem: null,
+    });
     // The new title may arrive in the same message, or in a later one.
     expect(applyUpdate(playing, { video: OTHER, title: "Second", seconds: 3 })).toMatchObject({ title: "Second", seconds: 3 });
     expect(applyUpdate(next, { title: "Second" }).title).toBe("Second");
@@ -155,6 +206,75 @@ describe("the status of the player", () => {
     expect(applyUpdate(broken, { seconds: 1 }).problem).toBe("not-embeddable");
     expect(applyUpdate(broken, { state: "playing" }).problem).toBeNull();
     expect(applyUpdate(broken, { video: OTHER }).problem).toBeNull();
+  });
+});
+
+describe("a press on a button beside the player", () => {
+  /** What the play button shows through a series of events: `true` for "playing". */
+  function button(assumed: boolean) {
+    let press: Press<boolean> | null = null;
+    let reported: boolean | null = null;
+    return {
+      press(value: boolean) {
+        press = { value, reportedThen: reported };
+      },
+      report(value: boolean | null) {
+        reported = value;
+        press = keepPress(press, reported);
+      },
+      get shows() {
+        return shownValue(press, reported, assumed);
+      },
+    };
+  }
+
+  it("shows what the player reports, and what is assumed until it has said anything", () => {
+    const play = button(true);
+    expect(play.shows).toBe(true);
+    play.report(false);
+    expect(play.shows).toBe(false);
+    play.report(true);
+    expect(play.shows).toBe(true);
+  });
+
+  it("counts at once, before the player has answered", () => {
+    const play = button(true);
+    play.report(true);
+    play.press(false);
+    expect(play.shows).toBe(false);
+    // The player follows: nothing changes on screen.
+    play.report(false);
+    expect(play.shows).toBe(false);
+  });
+
+  it("is over once the player has said something new, and does not come back", () => {
+    const play = button(true);
+    play.report(false);
+    play.press(true);
+    play.report(true);
+    // Paused again, this time in the player itself: just what it reported when "play" was pressed.
+    play.report(false);
+    expect(play.shows).toBe(false);
+  });
+
+  it("is all there is to go by with a player that says nothing", () => {
+    const play = button(true);
+    play.press(false);
+    expect(play.shows).toBe(false);
+    play.press(true);
+    expect(play.shows).toBe(true);
+    // Should it speak up after all, its word counts.
+    play.press(false);
+    play.report(true);
+    expect(play.shows).toBe(true);
+  });
+
+  it("is kept as it is while the player repeats itself", () => {
+    const press: Press<boolean> = { value: false, reportedThen: true };
+    expect(keepPress(press, true)).toBe(press);
+    expect(keepPress(press, false)).toBeNull();
+    expect(keepPress(press, null)).toBeNull();
+    expect(keepPress(null, true)).toBeNull();
   });
 });
 

@@ -4,7 +4,9 @@
  * Everything is kept in the browser first ("local-first"): the running timer,
  * the settings and every finished session live in localStorage, so the app
  * works with no database and offline. When the API reports a database, the
- * finished sessions are uploaded and the totals come from the server.
+ * finished sessions are uploaded and the totals come from the server. One
+ * setting is shared through the database as well: what the YouTube player
+ * plays (see `uploadPlaylist` and `adoptPlaylist`).
  *
  * Invariant: `local` holds exactly the finished sessions that the cached
  * server snapshot `remote` does not include. The total shown to the user is
@@ -36,6 +38,7 @@ import {
   type StudyStats,
   type TimerMode,
 } from "../types";
+import { canonicalLink, fromReference, sourceKey, type YouTubeSource } from "../youtube";
 import { ApiError, type TrackerApi } from "./api";
 import { newId as randomId } from "./id";
 import { sanitizeSettings, type Settings } from "./settings";
@@ -153,6 +156,13 @@ export interface TrackerStore {
   discardAwayTime(): void;
 
   updateSettings(patch: Partial<Settings>): void;
+  /**
+   * Chooses what the YouTube player plays (`null` forgets it). With a database
+   * the choice is stored there, so that every device has it.
+   */
+  choosePlaylist(source: YouTubeSource | null): void;
+  /** Shows or hides the YouTube player. */
+  setPlayerOpen(open: boolean): void;
 
   /** Uploads unsaved sessions and refreshes the totals. Never rejects. */
   sync(): Promise<void>;
@@ -663,16 +673,75 @@ export function createTrackerStore({
     }
   }
 
+  /** Whether two choices for the player are the same playlist or video (or both none). */
+  const samePlaylist = (a: YouTubeSource | null, b: YouTubeSource | null): boolean =>
+    a === null || b === null ? a === b : sourceKey(a) === sourceKey(b);
+
+  /** Whether the server turned the request itself down (as opposed to not answering, or failing). */
+  const turnedDown = (err: unknown): err is ApiError => err instanceof ApiError && err.status >= 400 && err.status < 500;
+
+  /** Stores the playlist that was chosen on this device, or its removal, in the database. */
+  async function uploadPlaylist(): Promise<void> {
+    const { source, unsaved } = state.settings.player;
+    if (!unsaved) return;
+
+    try {
+      if (source) await api.savePlaylist(canonicalLink(source));
+      else await api.deletePlaylist();
+    } catch (err) {
+      if (!turnedDown(err)) throw err;
+      // Nothing to remove is as good as removed. Any other refusal is not
+      // worth failing the whole sync for: the choice stays here and is offered again next time.
+      if (source !== null || err.status !== 404) return;
+    }
+    const storedAt = Date.now();
+    // Unless another choice was made while this one was on its way.
+    changeSettings((settings) =>
+      settings.player.unsaved && samePlaylist(settings.player.source, source)
+        ? { ...settings, player: { ...settings.player, unsaved: false, asOf: storedAt } }
+        : settings,
+    );
+  }
+
+  /**
+   * Takes over the playlist the database holds: the one that was chosen on
+   * another device. `requestedAt` is when the database was asked.
+   */
+  function adoptPlaylist(source: YouTubeSource | null, requestedAt: number): void {
+    const differs = (settings: Settings) => {
+      const { unsaved, asOf } = settings.player;
+      // A choice that waits to be stored counts for more than the answer.
+      if (unsaved) return false;
+      // So does what the database stored or handed out after this answer was
+      // asked for: another tab can be ahead. (A moment that is yet to come was
+      // written down by a clock that was wrong, and says nothing.)
+      if (asOf > requestedAt && asOf <= Date.now()) return false;
+      return !samePlaylist(settings.player.source, source);
+    };
+    if (!differs(state.settings)) return;
+    changeSettings((settings) =>
+      differs(settings) ? { ...settings, player: { ...settings.player, source, asOf: requestedAt } } : settings,
+    );
+  }
+
   async function download(): Promise<void> {
     // Whatever the server confirmed before this request is part of its answer.
     const included = new Set(state.local.filter((session) => session.synced).map((session) => session.id));
     const requestedAt = Date.now();
     const todayStart = new Date(startOfDay(requestedAt)).toISOString();
 
-    const [stats, page, log] = await Promise.all([
+    const [stats, page, log, playlist] = await Promise.all([
       api.stats(todayStart),
       api.sessions({ limit: PAGE_SIZE }),
       api.activity(),
+      // A server that refuses to say (one from before playlists were stored) leaves the choice as it is here.
+      api.playlist().then(
+        (value) => ({ known: true as const, value }),
+        (err: unknown) => {
+          if (turnedDown(err)) return { known: false as const };
+          throw err;
+        },
+      ),
     ]);
     const decoded = decodeActivity(log);
     if (!isStats(stats) || !isRecord(page) || !Array.isArray(page.sessions) || !decoded) {
@@ -706,6 +775,10 @@ export function createTrackerStore({
     );
     // Older pages continue from the first one, so they are only valid while it is unchanged.
     set({ sync: { status: "synced" }, ...(firstPageChanged ? { older: null } : {}) });
+
+    if (playlist.known) {
+      adoptPlaylist(isRecord(playlist.value) ? fromReference(playlist.value.playlistId) : null, requestedAt);
+    }
   }
 
   /** Takes a deleted session out of the cached activity, so the charts follow at once. */
@@ -741,6 +814,8 @@ export function createTrackerStore({
 
       if (disposed) return;
       await upload();
+      if (disposed) return;
+      await uploadPlaylist();
       if (disposed) return;
       await download();
       failures = 0;
@@ -881,6 +956,21 @@ export function createTrackerStore({
 
     updateSettings(patch) {
       changeSettings((settings) => sanitizeSettings({ ...settings, ...patch }));
+    },
+
+    choosePlaylist(source) {
+      changeSettings((settings) =>
+        sanitizeSettings({
+          ...settings,
+          // A new choice is put on screen; forgetting it leaves the player where it is.
+          player: { ...settings.player, source, open: source !== null || settings.player.open, unsaved: true },
+        }),
+      );
+      void sync();
+    },
+
+    setPlayerOpen(open) {
+      changeSettings((settings) => ({ ...settings, player: { ...settings.player, open } }));
     },
 
     sync,

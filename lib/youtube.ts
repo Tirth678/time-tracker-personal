@@ -1,6 +1,7 @@
 /**
- * YouTube links: what a pasted link points to, and the address of the player
- * for it. Pure functions; nothing here talks to YouTube.
+ * YouTube links: what a pasted link points to, how the choice is stored, and
+ * the address of the player for it. Pure functions; nothing here talks to
+ * YouTube. Shared by the browser and the API, which checks what it stores.
  */
 
 /** A playlist (optionally entered at one of its videos), or a single video. */
@@ -117,6 +118,46 @@ export function sanitizeYouTubeSource(value: unknown): YouTubeSource | null {
 export function sourceKey(source: YouTubeSource): string {
   return source.kind === "playlist" ? `playlist:${source.list}` : `video:${source.video}`;
 }
+
+// ───────────────────────────── as kept in the database ─────────────────────────────
+
+/** A single video is stored as this prefix and its id; a playlist as its id alone. */
+const VIDEO_REFERENCE_PREFIX = "video:";
+
+/** What is stored for a source. Only what identifies it: not where in it playback starts. */
+export function toReference(source: YouTubeSource): string {
+  return source.kind === "playlist" ? source.list : `${VIDEO_REFERENCE_PREFIX}${source.video}`;
+}
+
+/** Reads what was stored. `null` for anything that is not a playlist or a video. */
+export function fromReference(value: unknown): YouTubeSource | null {
+  if (typeof value !== "string") return null;
+  if (value.startsWith(VIDEO_REFERENCE_PREFIX)) {
+    const video = value.slice(VIDEO_REFERENCE_PREFIX.length);
+    return isVideoId(video) ? { kind: "video", video } : null;
+  }
+  if (LIST_ID.test(value)) return { kind: "playlist", list: value };
+  // The first version of the player stored a video id that was pasted on its own as if it were a playlist.
+  return isVideoId(value) ? { kind: "video", video: value } : null;
+}
+
+/** A link that leads to a source: what is sent to the API to have it stored. */
+export function canonicalLink(source: YouTubeSource): string {
+  return source.kind === "playlist"
+    ? `https://www.youtube.com/playlist?list=${source.list}`
+    : `https://www.youtube.com/watch?v=${source.video}`;
+}
+
+/**
+ * What is stored for a pasted link or playlist id, or `null` when it is
+ * nothing that can be played. The API checks its input with this.
+ */
+export function parseYouTubePlaylistId(input: string): string | null {
+  const link = parseYouTubeLink(input);
+  return link.ok ? toReference(link.source) : null;
+}
+
+// ───────────────────────────── the player ─────────────────────────────
 
 /** Where playback was when the player was last seen. */
 export interface PlaybackPosition {

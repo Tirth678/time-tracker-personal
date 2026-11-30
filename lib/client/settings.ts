@@ -1,7 +1,7 @@
 import { DEFAULT_POMODORO, type PomodoroSettings } from "../timer/engine";
 import { TIMER_MODES, type TimerMode } from "../types";
 import { normalizeMediaUrl } from "./media-probe";
-import { sanitizeYouTubeSource, type YouTubeSource } from "./youtube";
+import { sanitizeYouTubeSource, type YouTubeSource } from "../youtube";
 
 /** The built-in animated backdrops, in the order the settings panel shows them. */
 export const PRESETS = [
@@ -40,6 +40,19 @@ export interface Settings {
     source: YouTubeSource | null;
     /** Whether the player is on screen. */
     open: boolean;
+    /**
+     * The choice was made on this device and the database has not heard of it
+     * yet (or there is no database). It then counts for more than what the
+     * database holds.
+     */
+    unsaved: boolean;
+    /**
+     * When the database last had its say: the moment it stored the choice made
+     * here, or the moment it was asked for the one that was taken over from
+     * it. An answer that was asked for before that is out of date. By this
+     * device's clock; 0 for never.
+     */
+    asOf: number;
   };
 }
 
@@ -51,7 +64,7 @@ export const DEFAULT_SETTINGS: Settings = {
   dim: 0.35,
   muted: true,
   volume: 0.6,
-  player: { source: null, open: false },
+  player: { source: null, open: false, unsaved: false, asOf: 0 },
 };
 
 /** Allowed ranges for the Pomodoro numbers, shared by the settings UI. */
@@ -104,6 +117,10 @@ export function sanitizeSettings(value: unknown): Settings {
   const input = isRecord(value) ? value : {};
   const pomodoro = isRecord(input.pomodoro) ? input.pomodoro : {};
   const player = isRecord(input.player) ? input.player : {};
+  const source = sanitizeYouTubeSource(player.source);
+  // "No playlist" is a choice too (it was removed). One that cannot be read is
+  // not: it must not replace what the database holds.
+  const readable = source !== null || player.source === null || player.source === undefined;
   const limits = POMODORO_LIMITS;
   const defaults = DEFAULT_SETTINGS;
 
@@ -146,8 +163,11 @@ export function sanitizeSettings(value: unknown): Settings {
     muted: boolean(input.muted, defaults.muted),
     volume: number(input.volume, defaults.volume, 0, 1),
     player: {
-      source: sanitizeYouTubeSource(player.source),
+      source,
       open: boolean(player.open, defaults.player.open),
+      // A playlist that was chosen before the database kept it has not been stored there.
+      unsaved: readable && (typeof player.unsaved === "boolean" ? player.unsaved : source !== null),
+      asOf: number(player.asOf, defaults.player.asOf, 0, Number.MAX_SAFE_INTEGER, true),
     },
   };
 }

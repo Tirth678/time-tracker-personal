@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { TrackerApi } from "../../lib/client/api";
+import { ApiError, type TrackerApi } from "../../lib/client/api";
 import { DEFAULT_SETTINGS } from "../../lib/client/settings";
 import { memoryStorage, type KeyValueStorage } from "../../lib/client/storage";
 import {
@@ -460,15 +460,26 @@ describe("settings", () => {
   it("remember the playlist and whether the player is open", () => {
     const storage = memoryStorage();
     const store = open(storage);
-    expect(store.getState().settings.player).toEqual({ source: null, open: false });
+    expect(store.getState().settings.player).toEqual({ source: null, open: false, unsaved: false, asOf: 0 });
 
     const source = { kind: "playlist", list: "PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf", video: "jfKfPfyJRdk" } as const;
-    store.updateSettings({ player: { source, open: true } });
-    expect(open(storage).getState().settings.player).toEqual({ source, open: true });
+    store.choosePlaylist(source);
+    expect(open(storage).getState().settings.player).toEqual({ source, open: true, unsaved: true, asOf: 0 });
+
+    store.setPlayerOpen(false);
+    expect(open(storage).getState().settings.player).toEqual({ source, open: false, unsaved: true, asOf: 0 });
+
+    // Forgetting the playlist leaves the player where it is.
+    store.setPlayerOpen(true);
+    store.choosePlaylist(null);
+    expect(open(storage).getState().settings.player).toEqual({ source: null, open: true, unsaved: true, asOf: 0 });
 
     // Settings written before the player existed simply have none.
     storage.setItem(STORAGE_KEYS.settings, JSON.stringify({ mode: "pomodoro" }));
-    expect(open(storage).getState().settings).toMatchObject({ mode: "pomodoro", player: { source: null, open: false } });
+    expect(open(storage).getState().settings).toMatchObject({
+      mode: "pomodoro",
+      player: { source: null, open: false, unsaved: false, asOf: 0 },
+    });
   });
 
   it("only ever put a real playlist or video id into the player", () => {
@@ -478,9 +489,18 @@ describe("settings", () => {
       return open(storage).getState().settings.player;
     };
 
-    expect(load({ source: { kind: "video", video: "jfKfPfyJRdk" }, open: "yes" })).toEqual({
+    expect(load({ source: { kind: "video", video: "jfKfPfyJRdk" }, open: "yes", unsaved: false, asOf: 1234.4 })).toEqual({
       source: { kind: "video", video: "jfKfPfyJRdk" },
       open: false,
+      unsaved: false,
+      asOf: 1234,
+    });
+    // Chosen before the database kept the playlist: it has not been stored there yet.
+    expect(load({ source: { kind: "video", video: "jfKfPfyJRdk" }, open: true, asOf: "now" })).toEqual({
+      source: { kind: "video", video: "jfKfPfyJRdk" },
+      open: true,
+      unsaved: true,
+      asOf: 0,
     });
     for (const source of [
       { kind: "video", video: "jfKfPfyJRdk?autoplay=1" },
@@ -489,9 +509,16 @@ describe("settings", () => {
       "https://evil.example/embed",
       { kind: "url", url: "https://evil.example/embed" },
     ]) {
-      expect(load({ source, open: true })).toEqual({ source: null, open: true });
+      // Nor does a damaged choice count as one: the database keeps what it has.
+      expect(load({ source, open: true, unsaved: true })).toEqual({ source: null, open: true, unsaved: false, asOf: 0 });
     }
-    expect(load("player")).toEqual({ source: null, open: false });
+    expect(load({ source: null, open: true, unsaved: true, asOf: -5 })).toEqual({
+      source: null,
+      open: true,
+      unsaved: true,
+      asOf: 0,
+    });
+    expect(load("player")).toEqual({ source: null, open: false, unsaved: false, asOf: 0 });
   });
 });
 
@@ -1530,6 +1557,306 @@ describe("with a database", () => {
       await a.deleteSession(second.id);
       for (const tab of [a, b]) expect(charted(tab)).toEqual([["From A", 600]]);
     });
+  });
+});
+
+describe("the playlist of the YouTube player", () => {
+  const LIST = "PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf";
+  const OTHER_LIST = "PLanotherPlaylist0123456789";
+  const VIDEO = "jfKfPfyJRdk";
+  const playlist = { kind: "playlist", list: LIST } as const;
+  const other = { kind: "playlist", list: OTHER_LIST } as const;
+
+  /** What the player is set to. (When the database last had its say is bookkeeping: see the tests on answers that arrive late.) */
+  const player = (store: TrackerStore) => {
+    const { source, open, unsaved } = store.getState().settings.player;
+    return { source, open, unsaved };
+  };
+  /** What the database holds: a playlist id, `video:` and a video id, or nothing. */
+  const inDatabase = async () => (await live.store.getPlaylist())?.playlistId ?? null;
+
+  it("is stored in the database when it is chosen", async () => {
+    const store = open();
+    await store.sync();
+
+    // Entered at one of its videos, a minute and a half in.
+    const chosen = { ...playlist, video: VIDEO, start: 90 };
+    store.choosePlaylist(chosen);
+    expect(player(store)).toEqual({ source: chosen, open: true, unsaved: true });
+
+    await store.sync();
+    expect(await inDatabase()).toBe(LIST);
+    // Where in it playback began stays this device's business.
+    expect(player(store)).toEqual({ source: chosen, open: true, unsaved: false });
+    expect(store.getState().sync).toEqual({ status: "synced" });
+  });
+
+  it("stores a single video as a video", async () => {
+    const store = open();
+    store.choosePlaylist({ kind: "video", video: VIDEO, start: 30 });
+    await store.sync();
+    expect(await inDatabase()).toBe(`video:${VIDEO}`);
+
+    const elsewhere = open();
+    await elsewhere.sync();
+    expect(player(elsewhere).source).toEqual({ kind: "video", video: VIDEO });
+  });
+
+  it("is there on every other device, which keeps its player where it was", async () => {
+    const here = open();
+    here.choosePlaylist(playlist);
+    await here.sync();
+
+    const there = open();
+    await there.sync();
+    expect(player(there)).toEqual({ source: playlist, open: false, unsaved: false });
+
+    // A change made here reaches the other device with its next sync.
+    there.setPlayerOpen(true);
+    here.choosePlaylist(other);
+    await here.sync();
+    await there.sync();
+    expect(player(there)).toEqual({ source: other, open: true, unsaved: false });
+    expect(await inDatabase()).toBe(OTHER_LIST);
+  });
+
+  it("is forgotten everywhere once it is removed", async () => {
+    const here = open();
+    here.choosePlaylist(playlist);
+    await here.sync();
+    const there = open();
+    await there.sync();
+    expect(player(there).source).toEqual(playlist);
+
+    here.choosePlaylist(null);
+    await here.sync();
+    expect(await inDatabase()).toBeNull();
+    expect(player(here)).toEqual({ source: null, open: true, unsaved: false });
+
+    await there.sync();
+    expect(player(there).source).toBeNull();
+
+    // Removing what is not there is fine too.
+    there.choosePlaylist(null);
+    await there.sync();
+    expect(player(there)).toEqual({ source: null, open: false, unsaved: false });
+    expect(there.getState().sync).toEqual({ status: "synced" });
+  });
+
+  it("chosen without a connection, it is stored once the connection is back", async () => {
+    const storage = memoryStorage();
+    const store = open(storage);
+    live.setOnline(false);
+    store.choosePlaylist(playlist);
+    await store.sync();
+
+    expect(store.getState().sync).toEqual({ status: "error", reason: "offline" });
+    expect(player(store)).toEqual({ source: playlist, open: true, unsaved: true });
+    expect(await inDatabase()).toBeNull();
+    // It survives a reload in the meantime.
+    expect(player(open(storage))).toEqual({ source: playlist, open: true, unsaved: true });
+
+    live.setOnline(true);
+    await vi.waitFor(async () => expect(await inDatabase()).toBe(LIST));
+    await vi.waitFor(() => expect(player(store).unsaved).toBe(false));
+  });
+
+  it("the choice made here counts for more than an older one in the database", async () => {
+    await live.store.savePlaylist(OTHER_LIST);
+    const store = open();
+    live.setOnline(false);
+    store.choosePlaylist(playlist);
+    await store.sync();
+
+    live.setOnline(true);
+    await vi.waitFor(async () => expect(await inDatabase()).toBe(LIST));
+    await store.sync();
+    expect(player(store)).toEqual({ source: playlist, open: true, unsaved: false });
+  });
+
+  it("is not taken back by an answer that was already on its way", async () => {
+    await live.store.savePlaylist(OTHER_LIST);
+    const store = open();
+    await store.sync();
+    expect(player(store).source).toEqual(other);
+
+    // The database is asked, and before its answer arrives another playlist is chosen.
+    const held = live.hold("playlist");
+    const syncing = store.sync();
+    await held.reached;
+    store.choosePlaylist(playlist);
+    held.release();
+    await syncing;
+    await store.sync();
+
+    expect(player(store)).toEqual({ source: playlist, open: true, unsaved: false });
+    expect(await inDatabase()).toBe(LIST);
+  });
+
+  describe("with two tabs open", () => {
+    /** Two tabs of one browser, with the database holding the other playlist. */
+    async function twoTabs(): Promise<[TrackerStore, TrackerStore]> {
+      await live.store.savePlaylist(OTHER_LIST);
+      const storage = memoryStorage();
+      const tabs: TrackerStore[] = [];
+      const storageFor = (tab: number): KeyValueStorage => ({
+        getItem: (key) => storage.getItem(key),
+        setItem(key, value) {
+          storage.setItem(key, value);
+          tabs.forEach((otherTab, index) => index !== tab && otherTab.reload(key));
+        },
+        removeItem(key) {
+          storage.removeItem(key);
+          tabs.forEach((otherTab, index) => index !== tab && otherTab.reload(key));
+        },
+      });
+      tabs.push(open(storageFor(0)), open(storageFor(1)));
+      await tabs[0].sync();
+      for (const tab of tabs) expect(player(tab).source).toEqual(other);
+      return [tabs[0], tabs[1]];
+    }
+
+    it("is chosen, and stored, once for both", async () => {
+      const [a, b] = await twoTabs();
+      live.calls.length = 0;
+
+      a.choosePlaylist(playlist);
+      expect(player(b)).toEqual({ source: playlist, open: true, unsaved: true });
+      await a.sync();
+      expect(player(b)).toEqual({ source: playlist, open: true, unsaved: false });
+      expect(live.calls.filter((call) => call === "savePlaylist")).toHaveLength(1);
+    });
+
+    it("is not taken back by an answer that one tab asked for before the other stored the choice", async () => {
+      const [a, b] = await twoTabs();
+
+      // Tab A asks the database, which still holds the other playlist. Its answer is slow.
+      const held = live.hold("playlist");
+      const asking = a.sync();
+      await held.reached;
+
+      advance(SEC);
+      b.choosePlaylist(playlist);
+      await b.sync();
+      expect(await inDatabase()).toBe(LIST);
+
+      advance(SEC);
+      held.release();
+      await asking;
+      for (const tab of [a, b]) expect(player(tab)).toEqual({ source: playlist, open: true, unsaved: false });
+
+      // What the database says from then on counts again.
+      advance(SEC);
+      await live.store.savePlaylist(OTHER_LIST);
+      await a.sync();
+      for (const tab of [a, b]) expect(player(tab).source).toEqual(other);
+    });
+
+    it("keeps the newer of two answers that arrive out of order", async () => {
+      const [a, b] = await twoTabs();
+
+      const held = live.hold("playlist");
+      const asking = a.sync();
+      await held.reached;
+
+      // Meanwhile another device chooses a playlist, and tab B hears of it first.
+      advance(SEC);
+      await live.store.savePlaylist(LIST);
+      await b.sync();
+      for (const tab of [a, b]) expect(player(tab).source).toEqual(playlist);
+
+      advance(SEC);
+      held.release();
+      await asking;
+      for (const tab of [a, b]) expect(player(tab).source).toEqual(playlist);
+    });
+  });
+
+  it("is not held back for good by a clock that was wrong", async () => {
+    const storage = memoryStorage();
+    const ahead = { source: other, open: false, unsaved: false, asOf: T0 + 365 * 24 * HOUR };
+    storage.setItem(STORAGE_KEYS.settings, JSON.stringify({ player: ahead }));
+    await live.store.savePlaylist(LIST);
+
+    const store = open(storage);
+    await store.sync();
+    expect(player(store).source).toEqual(playlist);
+    expect(store.getState().settings.player.asOf).toBe(T0);
+  });
+
+  it("keeps a second choice that was made while the first one was being stored", async () => {
+    const store = open();
+    await store.sync();
+
+    const held = live.hold("savePlaylist");
+    store.choosePlaylist(other);
+    await held.reached;
+    store.choosePlaylist(playlist);
+    held.release();
+    await store.sync();
+
+    expect(player(store)).toEqual({ source: playlist, open: true, unsaved: false });
+    expect(await inDatabase()).toBe(LIST);
+  });
+
+  it("takes over what the first version of the player stored", async () => {
+    const store = open();
+    const stored = async (reference: string) => {
+      await live.store.savePlaylist(reference);
+      await store.sync();
+      return player(store).source;
+    };
+
+    expect(await stored(LIST)).toEqual(playlist);
+    expect(await stored(`video:${VIDEO}`)).toEqual({ kind: "video", video: VIDEO });
+    // A video id that was pasted on its own used to be stored as if it were a playlist.
+    expect(await stored(OTHER_LIST)).toEqual(other);
+    expect(await stored(VIDEO)).toEqual({ kind: "video", video: VIDEO });
+    // Watch later cannot be played outside YouTube: as good as nothing.
+    expect(await stored(OTHER_LIST)).toEqual(other);
+    expect(await stored("WL")).toBeNull();
+    expect(await stored("video:<script>")).toBeNull();
+  });
+
+  it("stays on the device without a database, and is uploaded once there is one", async () => {
+    live.setDatabase("not_configured");
+    const storage = memoryStorage();
+    const store = open(storage);
+    store.choosePlaylist(playlist);
+    await store.sync();
+
+    expect(store.getState().sync).toEqual({ status: "local" });
+    expect(player(store)).toEqual({ source: playlist, open: true, unsaved: true });
+    expect(live.calls).not.toContain("savePlaylist");
+    expect(player(open(storage)).source).toEqual(playlist);
+
+    live.setDatabase("connected");
+    await store.sync();
+    expect(await inDatabase()).toBe(LIST);
+    expect(player(store)).toEqual({ source: playlist, open: true, unsaved: false });
+  });
+
+  it("uploads a playlist that was chosen before the database kept it", async () => {
+    await live.store.savePlaylist(OTHER_LIST);
+    const storage = memoryStorage();
+    storage.setItem(STORAGE_KEYS.settings, JSON.stringify({ player: { source: playlist, open: true } }));
+    const store = open(storage);
+    await store.sync();
+
+    expect(await inDatabase()).toBe(LIST);
+    expect(player(store)).toEqual({ source: playlist, open: true, unsaved: false });
+  });
+
+  it("keeps the choice, and keeps syncing, when the server knows nothing of playlists", async () => {
+    const notFound = () => Promise.reject(new ApiError(404, "not_found", "Not found."));
+    const store = open(memoryStorage(), { ...live.api, playlist: notFound, savePlaylist: notFound, deletePlaylist: notFound });
+    study(store, "Maths", 30);
+    store.choosePlaylist(playlist);
+    await store.sync();
+
+    expect(store.getState().sync).toEqual({ status: "synced" });
+    expect(totals(store).sessionCount).toBe(1);
+    expect(player(store)).toEqual({ source: playlist, open: true, unsaved: true });
   });
 });
 

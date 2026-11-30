@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  canonicalLink,
   embedUrl,
+  fromReference,
   parseYouTubeLink,
+  parseYouTubePlaylistId,
   sanitizePosition,
   sanitizeYouTubeSource,
   sourceKey,
+  toReference,
   type YouTubeSource,
-} from "../../lib/client/youtube";
+} from "../../lib/youtube";
 
 const LIST = "PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf";
 const VIDEO = "jfKfPfyJRdk";
@@ -248,5 +252,48 @@ describe("sourceKey", () => {
     expect(sourceKey({ kind: "playlist", list: LIST })).toBe(sourceKey({ kind: "playlist", list: LIST, video: VIDEO, start: 9 }));
     expect(sourceKey({ kind: "playlist", list: LIST })).not.toBe(sourceKey({ kind: "video", video: VIDEO }));
     expect(sourceKey({ kind: "video", video: VIDEO })).toBe(`video:${VIDEO}`);
+  });
+});
+
+describe("a choice as the database keeps it", () => {
+  const playlist: YouTubeSource = { kind: "playlist", list: LIST };
+  const video: YouTubeSource = { kind: "video", video: VIDEO };
+
+  it("is the playlist id, or `video:` and the video id", () => {
+    expect(toReference(playlist)).toBe(LIST);
+    expect(toReference(video)).toBe(`video:${VIDEO}`);
+    // Where playback starts is not part of it.
+    expect(toReference({ ...playlist, video: VIDEO, start: 90 })).toBe(LIST);
+    expect(toReference({ ...video, start: 90 })).toBe(`video:${VIDEO}`);
+  });
+
+  it("is read back as the same playlist or video", () => {
+    for (const source of [playlist, video]) expect(fromReference(toReference(source))).toEqual(source);
+    // The first version of the player stored a video id pasted on its own as a playlist.
+    expect(fromReference(VIDEO)).toEqual(video);
+  });
+
+  it("is nothing when it is not a playlist or a video", () => {
+    for (const value of [null, undefined, 7, {}, "", "WL", "LL", "video:", "video:short", `video:${VIDEO}/../x`, "PL123", "a b c d e f g h"]) {
+      expect(fromReference(value)).toBeNull();
+    }
+  });
+
+  it("is what the API makes of the link that leads to it", () => {
+    for (const source of [playlist, video, { ...playlist, video: VIDEO, start: 5 }] as YouTubeSource[]) {
+      expect(parseYouTubePlaylistId(canonicalLink(source))).toBe(toReference(source));
+      expect(source ? sourceKey(fromReference(parseYouTubePlaylistId(canonicalLink(source))) as YouTubeSource) : null).toBe(
+        sourceKey(source),
+      );
+    }
+  });
+
+  it("is refused by the API for anything that cannot be played", () => {
+    expect(parseYouTubePlaylistId(`https://www.youtube.com/watch?v=${VIDEO}&list=${LIST}`)).toBe(LIST);
+    expect(parseYouTubePlaylistId(`https://youtu.be/${VIDEO}?t=90`)).toBe(`video:${VIDEO}`);
+    expect(parseYouTubePlaylistId(LIST)).toBe(LIST);
+    for (const input of ["", "https://example.com/music", "https://www.youtube.com/playlist?list=WL", "https://www.youtube.com/feed/library", VIDEO]) {
+      expect(parseYouTubePlaylistId(input)).toBeNull();
+    }
   });
 });

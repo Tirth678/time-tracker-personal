@@ -9,7 +9,7 @@
  * Pure functions; the component in `components/PlayerDock.tsx` does the talking.
  */
 
-import { isVideoId, sanitizePosition, type PlaybackPosition } from "./youtube";
+import { isVideoId, sanitizePosition, type PlaybackPosition } from "../youtube";
 
 /** Where the player's messages come from, and the only place commands are sent to. */
 export const YOUTUBE_ORIGIN = "https://www.youtube.com";
@@ -52,6 +52,7 @@ export interface PlayerUpdate {
   index?: number;
   /** How many videos the playlist has. */
   count?: number;
+  muted?: boolean;
   problem?: PlayerProblem;
 }
 
@@ -105,6 +106,7 @@ export function parsePlayerMessage(data: unknown): PlayerUpdate | null {
     if (typeof info.playlistIndex === "number" && Number.isInteger(info.playlistIndex) && info.playlistIndex >= 0) {
       update.index = info.playlistIndex;
     }
+    if (typeof info.muted === "boolean") update.muted = info.muted;
   }
 
   return Object.keys(update).length > 0 ? update : null;
@@ -120,6 +122,13 @@ export function subscribeMessage(id: string, event: "onStateChange" | "onError")
   return JSON.stringify({ event: "command", func: "addEventListener", args: [event], id, channel: "widget" });
 }
 
+/** What the buttons beside the player can ask of it. */
+export type PlayerCommand = "playVideo" | "pauseVideo" | "nextVideo" | "previousVideo" | "mute" | "unMute";
+
+export function commandMessage(id: string, command: PlayerCommand): string {
+  return JSON.stringify({ event: "command", func: command, args: [], id, channel: "widget" });
+}
+
 // ───────────────────────────── what is on, and where ─────────────────────────────
 
 /** Everything known about the player right now, gathered from its messages. */
@@ -131,6 +140,8 @@ export interface PlayerStatus {
   seconds: number;
   index: number | null;
   count: number | null;
+  /** Whether its sound is off; `null` until the player has said. */
+  muted: boolean | null;
   problem: PlayerProblem | null;
 }
 
@@ -141,8 +152,42 @@ export const NO_STATUS: PlayerStatus = {
   seconds: 0,
   index: null,
   count: null,
+  muted: null,
   problem: null,
 };
+
+/** Whether the player is playing, as far as it has said (`null`: it has not). Loading counts as playing. */
+export function isPlaying(status: PlayerStatus): boolean | null {
+  return status.state === null ? null : status.state === "playing" || status.state === "buffering";
+}
+
+/**
+ * A press on one of the buttons beside the player: what was asked for, and
+ * what the player was reporting at that moment (`null`: nothing yet).
+ */
+export interface Press<T> {
+  value: T;
+  reportedThen: T | null;
+}
+
+/**
+ * The press as it stands once the player reports `reported`: over as soon as
+ * the player has said something else than it did then. Its word counts again,
+ * and the press must not count a second time when the player later returns to
+ * what it was doing before.
+ */
+export function keepPress<T>(press: Press<T> | null, reported: T | null): Press<T> | null {
+  return press !== null && press.reportedThen === reported ? press : null;
+}
+
+/**
+ * What a button shows: what was pressed while that still stands, otherwise
+ * what the player reports, and `assumed` for a player that has said nothing.
+ */
+export function shownValue<T>(press: Press<T> | null, reported: T | null, assumed: T): T {
+  const standing = keepPress(press, reported);
+  return standing !== null ? standing.value : (reported ?? assumed);
+}
 
 /** Takes one message into account. Returns the same object when nothing changed. */
 export function applyUpdate(status: PlayerStatus, update: PlayerUpdate): PlayerStatus {
@@ -159,6 +204,7 @@ export function applyUpdate(status: PlayerStatus, update: PlayerUpdate): PlayerS
   if (update.seconds !== undefined) next.seconds = update.seconds;
   if (update.index !== undefined) next.index = update.index;
   if (update.count !== undefined) next.count = update.count;
+  if (update.muted !== undefined) next.muted = update.muted;
   if (update.state !== undefined) {
     next.state = update.state;
     if (update.state === "playing") next.problem = null;
